@@ -37,8 +37,8 @@ Clone https://github.com/larstalian/quiet-agents to a temporary folder, read ski
 
 ## Good to know
 
-- Your messages, failed agents and the last agent still working get through right away. Other reports wait 4 minutes at most.
-- Claude Code prints a grey "Prompt dropped by a hook" line for each report that waits.
+- Messages always get through right away, yours and your agents'. So do failed agents and the last one still working. Other reports wait 4 minutes at most.
+- While reports wait, a line above the prompt counts them.
 - Tested with Claude Code 2.1.358 on macOS.
 
 ## Saving even more
