@@ -44,4 +44,4 @@ Say how to undo it: `/plugin uninstall quiet-agents@quiet-agents`, and remove th
 
 ## 5. Check again
 
-After a week with the changes, run the script again. "Woken" should be far lower than before, and `subagentPromptCacheTtl` should show `now 1h`.
+After a week with the changes, run the script again. "Woken" should be far lower than before, and `subagentPromptCacheTtl` should show `1h: as now`.

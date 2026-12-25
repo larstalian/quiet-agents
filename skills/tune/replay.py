@@ -239,7 +239,8 @@ def main():
     print("\nPrompt cache lifetime, change in all usage (minus: costs more):")
     for name, key in (("subagents", "subagentPromptCacheTtl"), ("main", "promptCacheTtl")):
         x = r["cache"][name]
-        print(f"  {key:24} now {'1h' if x['hour_now'] > .5 else '5m'}   5m: {pc(x['5m_saves']):>6}   1h: {pc(x['1h_saves']):>6}")
+        now = "1h" if x["hour_now"] > .5 else "5m"
+        print(f"  {key:24}" + "".join(f"   {t}: {'as now' if t == now else pc(x[t + '_saves']):>6}" for t in ("5m", "1h")))
 
 
 if __name__ == "__main__":
