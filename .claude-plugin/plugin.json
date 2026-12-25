@@ -1,6 +1,6 @@
 {
   "name": "quiet-agents",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "Background agents report to your main thread together, not one wake-up each",
   "author": {
     "name": "Lars Talian",

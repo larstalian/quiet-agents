@@ -109,6 +109,7 @@ function checkLastWord($: EngineInterface, id: string, text: string) {
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     // `claude -p` ends when its turn does: nothing can wait there.
+    $.ui.status(undefined) // what 0.5 showed, after an update in an open session
     isInteractive = e.isInteractive
     cwd = e.cwd
     last = await $.clock.now()

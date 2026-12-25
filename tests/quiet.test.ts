@@ -19,6 +19,7 @@ const world = (on: any, at: Record<string, string>, stored = {}, fails: { drop?:
   })
   on('session.info', () => ({ value: { transcriptPath: '/t.jsonl' } }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  on('ui.status', () => ({ value: undefined }))
   on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
   on('agent.spawn', (_: any, e: any) => ({ model: 'm', agentId: e.description }))
   on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
