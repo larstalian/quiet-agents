@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""What would quiet-agents and the prompt cache settings have saved you?
+"""Where do your Claude Code tokens go, and what would quiet-agents and a few settings have saved you?
 
 Reads your own Claude Code transcripts and replays them. Nothing is changed or sent anywhere, and
 only counts and percentages are printed: no text, names or paths.
@@ -188,6 +188,27 @@ def lifetimes(calls):
     return five, hour
 
 
+def spending(calls, sub_calls):
+    """Shares of all usage: what it's spent on, long conversations, and subagents on Sonnet."""
+    total = write = read = said = sonnet = 0.0
+    beyond = {200_000: 0.0, 300_000: 0.0, 500_000: 0.0}
+    for c in (c[:8] for c in calls):
+        _, _, model, r, a, b, new, out = c
+        size = r + a + b + new
+        i, o, k = price(model, size)
+        total += cost(c)
+        read += r * k * i / 1e6
+        write += (a * 1.25 + b * 2) * i / 1e6
+        said += out * o / 1e6
+        for n in beyond:
+            beyond[n] += r * k * i / 1e6 * max(0, size - n) / (size or 1)
+    for c in (c[:8] for c in sub_calls):
+        sonnet += max(0, cost(c) - cost([c[0], c[1], "sonnet-5-6", *c[3:]]))
+    total = total or 1
+    return {"reading_again": read / total, "writing_cache": write / total, "answers": said / total,
+            "reading_beyond": {n: x / total for n, x in beyond.items()}, "subagents_on_sonnet_saves": sonnet / total}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--days", type=float, default=7)
@@ -227,11 +248,15 @@ def main():
         wrote = sum(c[4] + c[5] for cs in calls(group) for c in cs) or 1
         r["cache"][name] = {"hour_now": sum(c[5] for cs in calls(group) for c in cs) / wrote,
                             "5m_saves": (now - sum(b[0] for b in both)) / total, "1h_saves": (now - sum(b[1] for b in both)) / total}
+    flat = lambda group: [c for cs in calls(group) for c in cs]
+    r["spent_on"] = spending(flat(mains) + flat(subs), flat(subs))
     if a.json:
         return print(json.dumps(r, indent=1))
     pc = lambda x: f"{x:.0%}" if abs(x) >= .1 or x == 0 else f"{x:.1%}"
     print(f"Last {a.days:g} days: {r['sessions']} sessions and {r['subagents']} subagents, which were {pc(r['subagents_share'])} of your usage.")
-    print("Usage is tokens at API prices. These are estimates.\n")
+    x = r["spent_on"]
+    print(f"It went on writing the prompt cache ({pc(x['writing_cache'])}), reading conversations again ({pc(x['reading_again'])}) and answers ({pc(x['answers'])}).")
+    print("Usage is tokens at API prices. These are estimates.\n\nSAVES WITHOUT CHANGING THE WORK\n")
     x = r["plugin"]
     print(f"quiet-agents: agents woke your main threads {x['woken']:,} times; with it, {x['woken_with_it']:,}.")
     print(f"  saves {pc(x['saves'])} of all usage, {pc(x['saves_of_main'])} of main threads; a report that waits, waits {x['median_wait_minutes']:.1f} min (median)")
@@ -240,6 +265,11 @@ def main():
         x = r["cache"][name]
         now = "1h" if x["hour_now"] > .5 else "5m"
         print(f"  {key:24}" + "".join(f"   {t}: {'as now' if t == now else pc(x[t + '_saves']):>6}" for t in ("5m", "1h")))
+    x = r["spent_on"]
+    print("\nSAVES, BUT YOU GIVE SOMETHING UP\n")
+    print("Long conversations (autoCompactWindow): reading again what lies beyond")
+    print("  " + ", ".join(f"{n // 1000}k tokens took {pc(v)}" for n, v in x["reading_beyond"].items()))
+    print(f"Subagents on a cheaper model: the same tokens on Sonnet 5.6 would have saved {pc(x['subagents_on_sonnet_saves'])}")
 
 
 if __name__ == "__main__":

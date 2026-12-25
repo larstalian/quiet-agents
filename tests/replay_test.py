@@ -65,4 +65,8 @@ assert near(r["cache"]["main"]["5m_saves"], (8.2 - 10) / 8.2), r
 # One answer over several lines, and a session that repeats another's, count once.
 r = replay([user(0, "go"), call(1, M, id="x"), call(2, M, out=M, id="x")], [call(1, M, id="x", sub=True)])
 assert r["subagents"] == 0 or near(r["subagents_share"], 0), r
+# A 1M read on Opus is $0.20, a million written back $20; 800k of the read lies beyond 200k.
+r = replay([user(0, "go"), call(1, M)], [call(1, M, out=M, sub=True)])["spent_on"]
+assert near(r["answers"], 20 / 20.4) and near(r["reading_beyond"]["200000"], .32 / 20.4), r
+assert near(r["subagents_on_sonnet_saves"], 10.1 / 20.4), r  # $20.20 becomes $10.10
 print("ok")
