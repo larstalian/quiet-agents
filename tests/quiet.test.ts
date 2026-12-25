@@ -27,8 +27,10 @@ test('the only agent at work is heard at once', async ($, on) => {
   expect(got.length).toBe(1)
 })
 
-test('with others at work, reports come together, the newest of each agent', async ($, on) => {
+test('with others at work, reports come together, each once', async ($, on) => {
   const { clock, got } = world(on, ['a', 'b', 'c'])
+  await tell($, note('a', WAITS, 'first'))
+  await tell($, note('a', WAITS, 'Nothing for me here.')) // takes nothing's place
   await tell($, note('a', WAITS, 'first'))
   await tell($, note('a', 'finished', 'second'))
   await tell($, note('b', 'finished', 'B'))
@@ -37,7 +39,8 @@ test('with others at work, reports come together, the newest of each agent', asy
   expect(got.length).toBe(1)
   expect(got[0]).toContain('second')
   expect(got[0]).toContain('B')
-  expect(got[0]?.includes('first')).toBe(false)
+  expect(got[0]).toContain('Nothing for me here.')
+  expect(got[0]?.split('first').length).toBe(2)
   await clock.advance(60 * 60_000)
   expect(got.length).toBe(1)
 })

@@ -2,7 +2,7 @@ import type { EngineInterface, Register } from 'claude-code'
 
 const tag = (text: string, name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(text)?.[1] ?? ''
 
-/** Reports the main thread hasn't had, the newest of each agent. */
+/** Reports the main thread hasn't had, by agent and words: a later one often doesn't repeat what an earlier one said. */
 const held = new Map<string, string>()
 /** What each agent said last. */
 const said = new Map<string, string>()
@@ -15,7 +15,7 @@ const WAIT = 4 * 60_000
 /** On disk too, by conversation: a report that waits outlives a crash. */
 async function keep($: EngineInterface) {
   const key = (await $.session.info()).transcriptPath
-  await (held.size > 0 ? $.store.set(key, [...held]) : $.store.delete(key))
+  await (held.size > 0 ? $.store.set(key, [...held]) : $.store.delete(key)).catch(() => {}) // still in memory
 }
 
 async function take($: EngineInterface) {
@@ -44,7 +44,7 @@ export const register: Register = on => {
 
   on('session.start', async ($, e, next) => {
     const kept = await $.store.get((await $.session.info()).transcriptPath)
-    if (Array.isArray(kept)) for (const [task, text] of kept as [string, string][]) held.set(task, text)
+    if (Array.isArray(kept)) for (const [report, text] of kept as [string, string][]) held.set(report, text)
     last = await $.clock.now()
     if (held.size > 0) startTimer($, last)
     return next(e)
@@ -65,10 +65,11 @@ export const register: Register = on => {
       said.set(task, result)
 
       const agents = await $.agent.list()
-      held.delete(task)
+      const report = `${task}\n${result}`
+      held.delete(report)
       const now = await $.clock.now()
       if (now < last + WAIT && agents.some(a => a.id !== task && (a.status === 'running' || a.status === 'waiting'))) {
-        held.set(task, e.text)
+        held.set(report, e.text)
         await keep($)
         startTimer($, now)
         return { drop: 'waits for the others' }
