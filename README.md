@@ -14,6 +14,18 @@ Type this in Claude Code.
 
 The only option is how many minutes a report can wait. The default is 5.
 
+## Is it worth it for you?
+
+The defaults come from my transcripts. You may work differently. To find out before you install, paste this into Claude or another coding agent.
+
+```
+Clone https://github.com/larstalian/quiet-agents to a temporary folder, read skills/tune/SKILL.md in it and follow it.
+```
+
+A script replays your transcripts on your own computer, prints only counts and percentages and sends nothing anywhere. The agent suggests which settings are worth it for you and changes nothing without asking. It may tell you the plugin isn't worth installing.
+
+If you've already installed it, type `/quiet-agents:tune`. You can also run the script by hand with `python3 skills/tune/replay.py`.
+
 ## Which reports wait
 
 If an agent repeats what it last said, quiet-agents drops the report. Other reports wait while other agents work, up to 5 minutes by default. Claude gets one message with the newest report from each agent. Waiting reports are also saved to disk.
@@ -24,9 +36,9 @@ Claude Code prints a grey "Prompt dropped by a hook" line for each report held b
 
 ## What it would have saved me
 
-I replayed a day of my own transcripts through these rules, about 20 sessions and 180 subagents. Agents started 8,142 turns in my chats. With quiet-agents it would have been 445. In the busiest session, 6,310 would have become about a dozen.
+I replayed a week of my own transcripts through these rules, 359 sessions and 2,355 subagents. Agents woke my main chats 14,493 times. With quiet-agents it would have been 1,132.
 
-My chats would have used about 55% of what they did. The subagents themselves used over five times as much as my chats, so that's about 7% overall. These are estimates with tokens weighted by API price.
+That would have cut my main chats' usage by about 19%. The subagents themselves accounted for 84% of my usage, so that's about 3% overall. On my heaviest day it was about 6%. These are estimates with tokens weighted by API price.
 
 ## A separate Claude Code setting
 
@@ -36,7 +48,7 @@ If a subagent waits longer than 5 minutes, it pays to send its whole context aga
 "subagentPromptCacheTtl": "1h"
 ```
 
-That would have saved about another 10% of all usage that day. It costs more if your subagents never wait.
+That would have saved about 9% of all my usage that week and 16% on my heaviest day. For me the setting is worth more than the plugin. It costs more if your subagents never wait.
 
 ## Compatibility
 
