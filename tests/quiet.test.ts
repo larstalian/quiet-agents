@@ -10,6 +10,7 @@ const world = (on: any, running: string[], stored = {}) => {
   on('session.info', () => ({ value: { transcriptPath: '/t.jsonl' } }))
   on('ui.status', () => ({ value: undefined }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
   on('agent.list', () => ({ value: running.map(id => ({ id, status: 'running' })) }))
   on('prompt.submit', (_: any, e: any) => {
     got.push([e.text, ...(e.context ?? [])].join('\n+\n'))
@@ -18,6 +19,7 @@ const world = (on: any, running: string[], stored = {}) => {
   return { clock, got }
 }
 const tell = ($: any, text: string) => $.prompt.submit({ text, wait: false, origin: { kind: 'task-notification' } })
+const turn = ($: any, agentId?: string) => $.turn.complete({ turnId: 't', answer: '', reason: 'answer', agentId })
 const say = ($: any, text: string) => $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
 
 test('the only agent at work is heard at once', async ($, on) => {
@@ -72,4 +74,36 @@ test('what waited when Claude Code died is delivered after a restart', async ($,
   await clock.advance(5 * 60_000)
   expect(got.length).toBe(1)
   expect(got[0]).toContain('report A')
+})
+
+test('the wait counts from the main thread\'s last turn, not from the report', async ($, on) => {
+  const { clock, got } = world(on, ['a', 'b'])
+  await turn($)
+  await clock.advance(3 * 60_000)
+  await turn($, 'a') // a subagent's turn doesn't count
+  await tell($, note('a', 'finished', 'A'))
+  expect(got.length).toBe(0)
+  await clock.advance(60_000)
+  expect(got.length).toBe(1)
+})
+
+test('after a quiet spell the first report goes at once', async ($, on) => {
+  const { clock, got } = world(on, ['a', 'b'])
+  await turn($)
+  await clock.advance(10 * 60_000)
+  await tell($, note('a', 'finished', 'A'))
+  expect(got.length).toBe(1)
+})
+
+test('a turn meanwhile starts the wait again', async ($, on) => {
+  const { clock, got } = world(on, ['a', 'b'])
+  await tell($, note('a', 'finished', 'A'))
+  await clock.advance(2 * 60_000)
+  await say($, 'hello')
+  await turn($)
+  await tell($, note('b', WAITS, 'B'))
+  await clock.advance(3 * 60_000)
+  expect(got.length).toBe(1)
+  await clock.advance(60_000)
+  expect(got.length).toBe(2)
 })

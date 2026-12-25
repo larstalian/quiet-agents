@@ -1,11 +1,11 @@
 {
   "name": "quiet-agents",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Background agents report to your main thread together, not one wake-up each",
-  "author": { "name": "Lars Talian", "url": "https://github.com/larstalian" },
+  "author": {
+    "name": "Lars Talian",
+    "url": "https://github.com/larstalian"
+  },
   "repository": "https://github.com/larstalian/quiet-agents",
-  "license": "MIT",
-  "userConfig": {
-    "minutes": { "type": "number", "title": "Minutes", "description": "How long a report may wait for others", "default": 5, "min": 0 }
-  }
+  "license": "MIT"
 }

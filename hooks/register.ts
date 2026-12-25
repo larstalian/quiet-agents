@@ -7,6 +7,10 @@ const held = new Map<string, string>()
 /** What each agent said last. */
 const said = new Map<string, string>()
 let isTimed = false
+/** When the main thread last finished a turn: about when its prompt cache was last used. */
+let last = 0
+/** The shortest cache lapses 5 minutes after the last request started. */
+const WAIT = 4 * 60_000
 
 /** On disk too, by conversation: a report that waits outlives a crash. */
 async function keep($: EngineInterface) {
@@ -22,22 +26,28 @@ async function take($: EngineInterface) {
   return text
 }
 
-function startTimer($: EngineInterface, ms: number) {
+function startTimer($: EngineInterface, now: number) {
   if (isTimed) return
   isTimed = true
-  $.clock.after(ms, async () => {
+  $.clock.after(last + WAIT - now, async () => {
     isTimed = false
+    const then = await $.clock.now()
+    if (held.size > 0 && then < last + WAIT) return startTimer($, then) // a turn since took the earlier ones
     if (held.size > 0) await $.prompt.submit({ text: await take($) })
   })
 }
 
-export const register: Register = (on, options) => {
-  const wait = Number(options.minutes ?? 5) * 60_000
+export const register: Register = on => {
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) last = await $.clock.now()
+    return next(e)
+  })
 
   on('session.start', async ($, e, next) => {
     const kept = await $.store.get((await $.session.info()).transcriptPath)
     if (Array.isArray(kept)) for (const [task, text] of kept as [string, string][]) held.set(task, text)
-    if (held.size > 0) startTimer($, wait)
+    last = await $.clock.now()
+    if (held.size > 0) startTimer($, last)
     return next(e)
   })
 
@@ -57,10 +67,11 @@ export const register: Register = (on, options) => {
 
       const agents = await $.agent.list()
       held.delete(task)
-      if (agents.some(a => a.id !== task && (a.status === 'running' || a.status === 'waiting'))) {
+      const now = await $.clock.now()
+      if (now < last + WAIT && agents.some(a => a.id !== task && (a.status === 'running' || a.status === 'waiting'))) {
         held.set(task, e.text)
         await keep($)
-        startTimer($, wait)
+        startTimer($, now)
         return { drop: 'waits for the others' }
       }
     }

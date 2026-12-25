@@ -37,20 +37,20 @@ WAITS = "is waiting on its own background work"
 
 # Reading 1M tokens on Opus 5.6 is $0.20. The person's turn and seven of agents' turns: $1.60.
 M = 1_000_000
-rows = [user(0, "go"), call(1, M)]
+rows = [user(0, "go"), call(1, M)]                         # the wait ends at 241
 rows += [note(100, "a", WAITS, "Waiting."), call(101, M)]  # news: waits for b
 rows += [note(110, "a", WAITS, "Waiting."), call(111, M)]  # said already
 rows += [note(120, "a", WAITS, "Waiting."), call(121, M)]  # said already
-rows += [note(130, "b", "finished", "B"), call(131, M)]    # waits with it; both due at 220 with 2 minutes
+rows += [note(130, "b", "finished", "B"), call(131, M)]    # waits with it; both go at 241
 rows += [note(400, "b", "failed", "x", "failed"), call(401, M)]  # at once
 rows += [note(410, "b", "is working again: y", "", ""), call(411, M)]  # never news
 rows += [note(900, "a", "finished", "A"), call(901, M)]    # the last one at work: at once
-r = replay(rows)
-assert r["woken"] == 7, r
-assert r["wait"]["2"]["woken"] == 3, r  # the batch, the failure, the last one
-assert near(r["wait"]["2"]["saves"], 4 / 8), r
-assert r["wait"]["20"]["woken"] == 2, r  # the failure takes the batch along
-assert near(r["wait"]["20"]["saves"], 5 / 8), r
+r = replay(rows)["plugin"]
+assert (r["woken"], r["woken_with_it"]) == (7, 3), r
+assert near(r["saves"], 4 / 8) and near(r["median_wait_minutes"], 141 / 60), r
+# After a quiet spell the first report goes at once, though b still works.
+r = replay([user(0, "go"), call(1, M), note(600, "a", "finished", "A"), call(601, M), note(700, "b", "finished", "B"), call(701, M)])["plugin"]
+assert (r["woken"], r["woken_with_it"]) == (2, 2), r
 
 # A subagent writes 1M ($5), waits 10 minutes, and writes it all again ($5). With an hour: $8 + $0.20.
 r = replay([user(0, "go"), call(1)], [call(0, w5=M, sub=True), call(600, w5=M, sub=True)])

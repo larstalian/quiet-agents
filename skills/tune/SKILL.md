@@ -1,11 +1,11 @@
 ---
 name: tune
-description: Check on the user's own Claude Code transcripts what quiet-agents and the prompt cache settings would save them, and suggest settings that fit how they work. Use when they ask whether quiet-agents is worth it, how many minutes reports should wait, or how to use less with many subagents.
+description: Check on the user's own Claude Code transcripts what quiet-agents and the prompt cache settings would save them, and suggest what fits how they work. Use when they ask whether quiet-agents is worth it, or how to use less with many subagents.
 ---
 
-# Fit quiet-agents to how this person works
+# Does quiet-agents fit how this person works?
 
-The defaults come from one developer's transcripts. Someone who runs three subagents a day needs other settings than someone who runs a hundred, so measure first. Change nothing until they have said yes.
+The savings in the README come from one developer's transcripts. Someone who runs three subagents a day gets something else than someone who runs a hundred, so measure first. Change nothing until they have said yes.
 
 ## 1. Measure
 
@@ -21,9 +21,7 @@ The numbers are estimates: tokens at API prices, replayed by the plugin's rules.
 
 ## 2. Choose
 
-**Is the plugin worth it?** Look at "saves of all usage". Under about 1%, tell them it isn't worth installing. That is a fine answer.
-
-**How long may reports wait?** Take the shortest wait that is within half a percentage point of the best row. Longer only means they hear later.
+**Is the plugin worth it?** Look at what it saves of all usage. Under about 1%, tell them it isn't worth installing. That is a fine answer.
 
 **Subagents' prompt cache** (`subagentPromptCacheTtl`). Suggest `"1h"` if the 1h column is clearly above zero, 1% or more. If it is below zero, their subagents rarely wait and 5 minutes is right.
 
@@ -33,11 +31,11 @@ If the script itself seems wrong for them, for example because they use a model 
 
 ## 3. Tell them
 
-In a few plain sentences: what share of their usage each change would have saved, what you suggest, and what it costs them (reports come later; an hour's cache is dearer for subagents that never wait). Then ask which ones they want.
+In a few plain sentences: what share of their usage each change would have saved, what you suggest, and what it costs them (some reports come a few minutes later; an hour's cache is dearer for subagents that never wait). Then ask which they want.
 
 ## 4. Apply what they said yes to
 
-- **Plugin:** they type `/plugin install quiet-agents --marketplace larstalian/quiet-agents`. The wait is its one option, `minutes`: `/plugin configure quiet-agents@quiet-agents`.
+- **Plugin:** they type `/plugin install quiet-agents --marketplace larstalian/quiet-agents`. There is nothing to set.
 - **Cache settings:** add the key to `~/.claude/settings.json`, keeping everything else in it. Not if `FORCE_PROMPT_CACHING_5M`, `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` or `CLAUDE_CODE_PROMPT_CACHE_TTL` is set: those win, so tell them. [How it works](https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself).
 
 Say how to undo it: `/plugin uninstall quiet-agents@quiet-agents`, and remove the key.

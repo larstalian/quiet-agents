@@ -10,7 +10,7 @@ import argparse, glob, json, os, re, sys, time
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 
-MINUTES = (0, 2, 5, 10, 20)
+WAIT = 4 * 60  # as in hooks/register.ts
 # Dollars per million tokens: input, output, and what a cache read costs of the input price.
 # From https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-25; the first match counts.
 PRICES = (
@@ -108,7 +108,7 @@ def turns(items):
     return [t for t in out if t[1]]
 
 
-def quiet(ts, wait):
+def quiet(ts):
     """The plugin's rules over one main thread: (wake-ups, their cost) before and after, and each report's wait."""
     last = {}
     for starts, _ in ts:
@@ -116,6 +116,7 @@ def quiet(ts, wait):
             if s[0] == "note":
                 last[s[2]] = s[1]
     said, held, due, one = {}, {}, None, 0
+    end = ts[0][0][0][1] if ts else 0  # of the last turn there would have been
     was = now = 0
     paid = pays = 0.0
     waits = []
@@ -130,6 +131,7 @@ def quiet(ts, wait):
         total, first = sum(map(cost, (c[:8] for c in calls))), cost(calls[0][:8])
         if due is not None and starts[0][1] >= due:
             now, pays = now + 1, pays + one
+            end = due
             deliver(due)
         only_agents, wakes = all(s[0] == "note" for s in starts), False
         for s in starts:
@@ -145,9 +147,9 @@ def quiet(ts, wait):
             if how == "is waiting on its own background work" and said.get(task) == result:
                 continue
             said[task] = result
-            if any(k != task and v > t for k, v in last.items()):  # others still at work
+            if t < end + WAIT and any(k != task and v > t for k, v in last.items()):  # others still at work
                 held.setdefault(task, t)
-                due = t + wait if due is None else due
+                due = end + WAIT
             else:
                 held.pop(task, None)
                 wakes = True
@@ -155,6 +157,7 @@ def quiet(ts, wait):
             was, paid = was + 1, paid + total
         if wakes:
             deliver(starts[-1][1])
+            end = calls[-1][1]
             if only_agents:
                 now, pays = now + 1, pays + total
         else:
@@ -213,15 +216,12 @@ def main():
     spent = lambda group: sum(cost(c[:8]) for cs in calls(group) for c in cs)
     main_cost, sub_cost = spent(mains), spent(subs)
     total = (main_cost + sub_cost) or 1
-    r = {"days": a.days, "sessions": len(mains), "subagents": len(subs), "subagents_share": sub_cost / total, "wait": {}, "cache": {}}
-    ts = [turns(m) for m in mains]
-    for m in MINUTES:
-        q = [quiet(t, m * 60) for t in ts]
-        waits = sorted(w for x in q for w in x[4])
-        r["woken"] = sum(x[0] for x in q)
-        saved = sum(x[1] - x[3] for x in q)
-        r["wait"][m] = {"woken": sum(x[2] for x in q), "saves": saved / total, "saves_of_main": saved / (main_cost or 1),
-                        "median_wait_minutes": waits[len(waits) // 2] / 60 if waits else 0}
+    r = {"days": a.days, "sessions": len(mains), "subagents": len(subs), "subagents_share": sub_cost / total, "cache": {}}
+    q = [quiet(turns(m)) for m in mains]
+    waits = sorted(w for x in q for w in x[4])
+    saved = sum(x[1] - x[3] for x in q)
+    r["plugin"] = {"woken": sum(x[0] for x in q), "woken_with_it": sum(x[2] for x in q), "saves": saved / total, "saves_of_main": saved / (main_cost or 1),
+                   "median_wait_minutes": waits[len(waits) // 2] / 60 if waits else 0}
     for name, group, now in (("main", mains, main_cost), ("subagents", subs, sub_cost)):
         both = [lifetimes(cs) for cs in calls(group)]
         wrote = sum(c[4] + c[5] for cs in calls(group) for c in cs) or 1
@@ -232,10 +232,9 @@ def main():
     pc = lambda x: f"{x:.0%}" if abs(x) >= .1 or x == 0 else f"{x:.1%}"
     print(f"Last {a.days:g} days: {r['sessions']} sessions and {r['subagents']} subagents, which were {pc(r['subagents_share'])} of your usage.")
     print("Usage is tokens at API prices. These are estimates.\n")
-    print(f"quiet-agents: agents woke your main threads {r['woken']:,} times.")
-    print("  reports wait   woken   saves of all usage   of main threads   median wait")
-    for m, x in r["wait"].items():
-        print(f"  {m:>4} min {x['woken']:>13,} {pc(x['saves']):>20} {pc(x['saves_of_main']):>17} {x['median_wait_minutes']:>9.1f} min")
+    x = r["plugin"]
+    print(f"quiet-agents: agents woke your main threads {x['woken']:,} times; with it, {x['woken_with_it']:,}.")
+    print(f"  saves {pc(x['saves'])} of all usage, {pc(x['saves_of_main'])} of main threads; a report that waits, waits {x['median_wait_minutes']:.1f} min (median)")
     print("\nPrompt cache lifetime, change in all usage (minus: costs more):")
     for name, key in (("subagents", "subagentPromptCacheTtl"), ("main", "promptCacheTtl")):
         x = r["cache"][name]

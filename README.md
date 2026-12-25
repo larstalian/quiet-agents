@@ -12,23 +12,23 @@ Type this in Claude Code.
 /plugin install quiet-agents --marketplace larstalian/quiet-agents
 ```
 
-The only option is how many minutes a report can wait. The default is 5.
+There's nothing to set.
 
 ## Is it worth it for you?
 
-The defaults come from my transcripts. You may work differently. To find out before you install, paste this into Claude or another coding agent.
+The numbers below come from my transcripts. You may work differently. To find out before you install, paste this into Claude or another coding agent.
 
 ```
 Clone https://github.com/larstalian/quiet-agents to a temporary folder, read skills/tune/SKILL.md in it and follow it.
 ```
 
-A script replays your transcripts on your own computer, prints only counts and percentages and sends nothing anywhere. The agent suggests which settings are worth it for you and changes nothing without asking. It may tell you the plugin isn't worth installing.
+A script replays your transcripts on your own computer, prints only counts and percentages and sends nothing anywhere. The agent tells you what's worth it for you and changes nothing without asking. It may tell you the plugin isn't worth installing.
 
 If you've already installed it, type `/quiet-agents:tune`. You can also run the script by hand with `python3 skills/tune/replay.py`.
 
 ## Which reports wait
 
-If an agent repeats what it last said, quiet-agents drops the report. Other reports wait while other agents work, up to 5 minutes by default. Claude gets one message with the newest report from each agent. Waiting reports are also saved to disk.
+If an agent repeats what it last said, quiet-agents drops the report. Other reports wait while other agents work, until 4 minutes after Claude's last turn. That's just before the shortest prompt cache runs out, so reading the conversation again stays cheap. Claude gets one message with the newest report from each agent. Waiting reports are also saved to disk.
 
 Your messages, reports from failed agents, results from finished background commands and the last working agent's report arrive right away. They bring along any waiting reports.
 
@@ -36,9 +36,9 @@ Claude Code prints a grey "Prompt dropped by a hook" line for each report held b
 
 ## What it would have saved me
 
-I replayed a week of my own transcripts through these rules, 359 sessions and 2,355 subagents. Agents woke my main chats 14,493 times. With quiet-agents it would have been 1,132.
+I replayed a week of my own transcripts through these rules, 360 sessions and 2,358 subagents. Agents woke my main chats 14,612 times. With quiet-agents it would have been 2,091.
 
-That would have cut my main chats' usage by about 19%. The subagents themselves accounted for 84% of my usage, so that's about 3% overall. On my heaviest day it was about 6%. These are estimates with tokens weighted by API price.
+That would have cut my main chats' usage by about 17%. The subagents themselves accounted for 84% of my usage, so that's about 3% overall. On my heaviest day it was about 6%. These are estimates with tokens weighted by API price.
 
 ## A separate Claude Code setting
 
