@@ -16,7 +16,6 @@ const WAIT = 4 * 60_000
 async function keep($: EngineInterface) {
   const key = (await $.session.info()).transcriptPath
   await (held.size > 0 ? $.store.set(key, [...held]) : $.store.delete(key))
-  $.ui.status(held.size > 0 ? `${held.size} report${held.size > 1 ? 's' : ''} waiting` : undefined)
 }
 
 async function take($: EngineInterface) {

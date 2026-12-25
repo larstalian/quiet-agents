@@ -8,7 +8,6 @@ const world = (on: any, running: string[], stored = {}) => {
   const got: string[] = []
   mock.store(on, stored)
   on('session.info', () => ({ value: { transcriptPath: '/t.jsonl' } }))
-  on('ui.status', () => ({ value: undefined }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
   on('agent.list', () => ({ value: running.map(id => ({ id, status: 'running' })) }))
