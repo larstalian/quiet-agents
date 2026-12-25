@@ -10,7 +10,7 @@ import argparse, glob, json, os, re, sys, time
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 
-WAIT = 4 * 60  # as in hooks/register.tsx
+WAIT = 4 * 60  # as in hooks/register.ts
 # Dollars per million tokens: input, output, and what a cache read costs of the input price.
 # From https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-25; the first match counts.
 PRICES = (
