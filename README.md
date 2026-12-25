@@ -23,9 +23,13 @@ Then:
 
 ## What it saves
 
-For me it would have been about 12% in one week, and 22% on my heaviest day.
+Up to 30% of a heavy session, for me.
 
-A quarter of that is the plugin. The rest is one setting that tune found: subagents lose their prompt cache after 5 minutes, so one that waits for a build pays for its whole context again. `"subagentPromptCacheTtl": "1h"` fixes it.
+On my busiest day, agents woke Claude 6,389 times in one session. With quiet-agents it would have been 68.
+
+Two of my three heaviest sessions that day would have used 30% less, and the heaviest 23%. Across everything I ran, light sessions too, it was 22% that day and 12% over the week.
+
+Part of that is the plugin. The bigger part is one setting that tune found: subagents lose their prompt cache after 5 minutes, so one that waits for a build pays for its whole context again. `"subagentPromptCacheTtl": "1h"` fixes it.
 
 These are estimates from replaying my transcripts. Yours will differ, so to check before you install, paste this to Claude:
 
