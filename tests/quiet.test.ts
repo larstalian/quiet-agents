@@ -10,6 +10,7 @@ const world = (on: any, running: string[], stored = {}) => {
   on('session.info', () => ({ value: { transcriptPath: '/t.jsonl' } }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
   on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
+  on('session.send', () => ({ isDelivered: true }))
   on('agent.list', () => ({ value: running.map(id => ({ id, status: 'running' })) }))
   on('prompt.submit', (_: any, e: any) => {
     got.push([e.text, ...(e.context ?? [])].join('\n+\n'))
@@ -54,6 +55,37 @@ test('a repeat, and "working again", are never news', async ($, on) => {
   await tell($, note('a', 'is working again: another agent (b) sent it a message', '', ''))
   await clock.advance(60 * 60_000)
   expect(got.length).toBe(1)
+})
+
+test('the same words after a message to that agent are its answer', async ($, on) => {
+  const { clock, got } = world(on, ['a', 'b'])
+  const send = (to: string, agentId?: string) => ($ as any).session.send({ to, text: 'job 2', agentId })
+  await tell($, note('a', WAITS, 'Done.'))
+  await clock.advance(5 * 60_000)
+  await send('b')
+  await send('a', 'b') // another agent's message, not the main thread's
+  await tell($, note('a', WAITS, 'Done.'))
+  await clock.advance(5 * 60_000)
+  expect(got.length).toBe(2) // 'b' had said nothing, so it could have been a name
+  await tell($, note('b', WAITS, 'B'))
+  await clock.advance(5 * 60_000)
+  await send('b')
+  await tell($, note('a', WAITS, 'Done.'))
+  await clock.advance(5 * 60_000)
+  expect(got.length).toBe(3)
+  await send('a')
+  await tell($, note('a', WAITS, 'Done.'))
+  await clock.advance(5 * 60_000)
+  expect(got.length).toBe(4)
+})
+
+test('words that came during a turn are not remembered: a message may have crossed them', async ($, on) => {
+  const { clock, got } = world(on, ['a', 'b'])
+  await ($ as any).prompt.submit({ text: note('a', WAITS, 'Done.'), wait: false, turnId: 't', origin: { kind: 'task-notification' } })
+  await clock.advance(5 * 60_000)
+  await tell($, note('a', WAITS, 'Done.'))
+  await clock.advance(5 * 60_000)
+  expect(got.length).toBe(2)
 })
 
 test('the person, a failure and other work go at once, and take what waits along', async ($, on) => {

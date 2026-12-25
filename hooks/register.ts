@@ -42,6 +42,12 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // After a message to an agent, the same words are its answer. (By a name, it could be any of them.)
+  on('session.send', ($, e, next) => {
+    if (e.agentId === undefined && !said.delete(e.to)) said.clear()
+    return next(e)
+  })
+
   on('session.start', async ($, e, next) => {
     const kept = await $.store.get((await $.session.info()).transcriptPath)
     if (Array.isArray(kept)) for (const [report, text] of kept as [string, string][]) held.set(report, text)
@@ -62,7 +68,9 @@ export const register: Register = on => {
       const task = tag(e.text, 'task-id')
       const result = tag(e.text, 'result')
       if (summary.endsWith(' is waiting on its own background work') && said.get(task) === result) return { drop: 'nothing new' }
-      said.set(task, result)
+      // Into a running turn it may be from before a message that turn sent.
+      if (e.turnId === undefined) said.set(task, result)
+      else said.delete(task)
 
       const agents = await $.agent.list()
       const report = `${task}\n${result}`
