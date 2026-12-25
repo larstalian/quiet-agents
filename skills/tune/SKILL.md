@@ -1,6 +1,6 @@
 ---
 name: tune
-description: Find out from the user's own Claude Code transcripts where their tokens go, and suggest which settings would save them some, including the quiet-agents plugin, prompt cache lifetimes, long conversations and the model subagents run on. Use when they want to use fewer tokens or hit their usage limit less, or ask whether quiet-agents is worth it.
+description: Find out from the user's own Claude Code transcripts where their tokens go, and suggest what would save them some without changing the work: the quiet-agents plugin and prompt cache lifetimes. Use when they want to use fewer tokens or hit their usage limit less, or ask whether quiet-agents is worth it.
 ---
 
 # Use fewer tokens, the way this person works
@@ -21,7 +21,7 @@ The numbers are estimates from tokens at API prices. A subscription's limits may
 
 Look at `~/.claude/settings.json` too, only for the keys named below, so you don't suggest what they already have. Don't print the rest of it.
 
-## 2. What saves without changing the work
+## 2. Suggest what saves without changing the work
 
 **Subagents' prompt cache**, `"subagentPromptCacheTtl": "1h"`. Suggest it if the 1h column is 1% or more. It pays when subagents pause for 5 to 60 minutes, for a build or a review. Below zero, theirs rarely wait and 5 minutes is right. How many subagents they run says little about it.
 
@@ -29,9 +29,9 @@ Look at `~/.claude/settings.json` too, only for the keys named below, so you don
 
 **The quiet-agents plugin.** Suggest it if it saves 1% or more of all usage. Below that, tell them it isn't worth installing. That is a fine answer.
 
-## 3. What saves, but costs them something
+## 3. Only if they ask how to save more
 
-Bring these up only if the number is large, 10% or more, and say what they give up. Never recommend one as if it were free.
+These change the results, so don't bring them up yourself. If they ask, run the script with `--more`, and say what each gives up.
 
 **Shorter conversations**, `"autoCompactWindow": 300000`, or another size of at least 100000. Claude summarises the conversation when it gets that long, so it forgets details sooner. The share printed is what re-reading the part beyond that size took. The real saving is smaller, as each summary costs something too. `/clear` between unrelated tasks does the same and loses nothing they need.
 
@@ -41,7 +41,7 @@ Bring these up only if the number is large, 10% or more, and say what they give 
 
 ## 4. Tell them, and ask
 
-In a few plain sentences: where their tokens go, what you suggest and what share it would have saved, and what each costs them. Name what isn't worth it for them. Then ask which they want.
+Keep it to a few plain sentences: where their tokens go, what you suggest, and what share it would have saved. Say what isn't worth it for them. Then ask which they want.
 
 ## 5. Apply what they said yes to
 

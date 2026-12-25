@@ -4,7 +4,7 @@
 Reads your own Claude Code transcripts and replays them. Nothing is changed or sent anywhere, and
 only counts and percentages are printed: no text, names or paths.
 
-    python3 replay.py [--days 7] [--json]
+    python3 replay.py [--days 7] [--more] [--json]
 """
 import argparse, glob, json, os, re, sys, time
 from concurrent.futures import ProcessPoolExecutor
@@ -212,6 +212,7 @@ def spending(calls, sub_calls):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--days", type=float, default=7)
+    p.add_argument("--more", action="store_true", help="also what would save more but change the work")
     p.add_argument("--json", action="store_true", help="the numbers, for a program")
     p.add_argument("--projects", default=os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects"), help=argparse.SUPPRESS)
     a = p.parse_args()
@@ -256,7 +257,7 @@ def main():
     print(f"Last {a.days:g} days: {r['sessions']} sessions and {r['subagents']} subagents, which were {pc(r['subagents_share'])} of your usage.")
     x = r["spent_on"]
     print(f"It went on writing the prompt cache ({pc(x['writing_cache'])}), reading conversations again ({pc(x['reading_again'])}) and answers ({pc(x['answers'])}).")
-    print("Usage is tokens at API prices. These are estimates.\n\nSAVES WITHOUT CHANGING THE WORK\n")
+    print("Usage is tokens at API prices. These are estimates.\n")
     x = r["plugin"]
     print(f"quiet-agents: agents woke your main threads {x['woken']:,} times; with it, {x['woken_with_it']:,}.")
     print(f"  saves {pc(x['saves'])} of all usage, {pc(x['saves_of_main'])} of main threads; a report that waits, waits {x['median_wait_minutes']:.1f} min (median)")
@@ -265,11 +266,12 @@ def main():
         x = r["cache"][name]
         now = "1h" if x["hour_now"] > .5 else "5m"
         print(f"  {key:24}" + "".join(f"   {t}: {'as now' if t == now else pc(x[t + '_saves']):>6}" for t in ("5m", "1h")))
+    if not a.more:
+        return
     x = r["spent_on"]
-    print("\nSAVES, BUT YOU GIVE SOMETHING UP\n")
-    print("Long conversations (autoCompactWindow): reading again what lies beyond")
-    print("  " + ", ".join(f"{n // 1000}k tokens took {pc(v)}" for n, v in x["reading_beyond"].items()))
-    print(f"Subagents on a cheaper model: the same tokens on Sonnet 5.6 would have saved {pc(x['subagents_on_sonnet_saves'])}")
+    print("\nSaves more, but changes the work:")
+    print("  long conversations (autoCompactWindow): reading again what lies beyond " + ", ".join(f"{n // 1000}k tokens took {pc(v)}" for n, v in x["reading_beyond"].items()))
+    print(f"  subagents on a cheaper model: the same tokens on Sonnet 5.6 would have saved {pc(x['subagents_on_sonnet_saves'])}")
 
 
 if __name__ == "__main__":
