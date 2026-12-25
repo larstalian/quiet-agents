@@ -1,6 +1,6 @@
 # quiet-agents
 
-Running a lot of subagents in Claude Code can eat through your usage limit. Much of it goes on Claude reading the same conversation again and again. This cuts that. Same models, same work.
+Running a lot of subagents in Claude Code can eat through your usage limit. Much of it goes on Claude reading the same conversation again and again. This cuts that: up to 30% of my heaviest sessions and 12% of my whole week, with the same models doing the same work.
 
 ## Install
 
@@ -22,8 +22,6 @@ Then:
 - **Tune** looks at your own transcripts, finds what's costing you, and suggests the settings that fit how you work. It runs on your computer and asks before changing anything.
 
 ## What it saves
-
-Up to 30% of a heavy session, for me.
 
 On my busiest day, agents woke Claude 6,389 times in one session. With quiet-agents it would have been 68.
 
