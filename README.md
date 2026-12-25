@@ -1,54 +1,45 @@
 # quiet-agents
 
-If you run a lot of background subagents in Claude Code, every one that stops wakes your main thread. Each wake-up re-reads the whole conversation, and most of them say nothing new.
+Every time a background subagent stops, even just to say "Waiting.", Claude Code starts a new turn in your chat and Claude reads the whole conversation again. quiet-agents drops repeats and delivers the other reports together.
 
-This plugin makes the reports wait for each other, so the main thread wakes once and gets them together.
+With a hundred subagents, thousands of turns that say nothing new can eat through your usage limit.
 
 ## Install
 
-In Claude Code:
+Type this in Claude Code.
 
 ```
 /plugin install quiet-agents --marketplace larstalian/quiet-agents
 ```
 
-That's it. There's one option: how many minutes a report may wait (5).
+The only option is how many minutes a report can wait. The default is 5.
 
-## What it does
+## Which reports wait
 
-- **Nothing new:** an agent that says the same as last time ("Waiting.") doesn't wake the main thread.
-- **Reports** wait while other agents are still working, 5 minutes at most. Then they arrive together, the newest from each agent.
-- **Right away, as before:** your own messages, failed agents, finished commands, and the last agent still working. They bring the waiting reports along.
+If an agent repeats what it last said, quiet-agents drops the report. Other reports wait while other agents work, up to 5 minutes by default. Claude gets one message with the newest report from each agent. Waiting reports are also saved to disk.
 
-Waiting reports are kept on disk too, in case Claude Code dies before they're delivered.
+Your messages, reports from failed agents, results from finished background commands and the last working agent's report arrive right away. They bring along any waiting reports.
 
-## How much it saves
+Claude Code prints a grey "Prompt dropped by a hook" line for each report held back or dropped. Subagents that start their own subagents still wake each other.
 
-I replayed one real day of mine through it: some 20 sessions, 180 subagents.
+## What it would have saved me
 
-| | Before | With quiet-agents |
-| --- | --- | --- |
-| Times agents woke a main thread | 8,142 | 445 |
-| What the main threads used | 100% | about 55% |
+I replayed a day of my own transcripts through these rules, about 20 sessions and 180 subagents. Agents started 8,142 turns in my chats. With quiet-agents it would have been 445. In the busiest session, 6,310 would have become about a dozen.
 
-The worst session goes from 6,310 wake-ups to about a dozen. These are estimates from transcripts, with tokens weighted by API price.
+My chats would have used about 55% of what they did. The subagents themselves used over five times as much as my chats, so that's about 7% overall. These are estimates with tokens weighted by API price.
 
-That's the main threads only. My subagents used over five times as much as those, so it came to about 7% of everything. If yours are like that, change this too:
+## A separate Claude Code setting
 
-## Also worth setting
-
-Subagents keep their prompt cache for 5 minutes. One that waits longer for a build pays to write its whole context again. In `~/.claude/settings.json`:
+If a subagent waits longer than 5 minutes, it pays to send its whole context again. That's how long its prompt cache lasts. To [extend it to an hour](https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself), add this to `~/.claude/settings.json`.
 
 ```json
 "subagentPromptCacheTtl": "1h"
 ```
 
-On the same day that's another 10% of everything. It costs more if your subagents never wait ([docs](https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself)).
+That would have saved about another 10% of all usage that day. It costs more if your subagents never wait.
 
-## Good to know
+## Compatibility
 
-- Subagents that start their own subagents still wake each other. Only the main thread is quiet so far.
-- Claude Code prints a grey "Prompt dropped by a hook" line for each report that waits. Nothing is lost.
-- It's new. Tested with Claude Code 2.1.358 on macOS.
+This plugin is new. I tested it with Claude Code 2.1.358 on macOS.
 
-MIT
+MIT license.
