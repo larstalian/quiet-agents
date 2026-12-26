@@ -23,7 +23,7 @@ Then:
 
 ## What it saves
 
-On my busiest day, agents woke Claude 6,389 times in one session. With quiet-agents it would have been 68.
+In one day, agents woke Claude 6,389 times in one session. With quiet-agents it would have been 68.
 
 Two of my three heaviest sessions that day would have used 30% less, and the heaviest 23%. Across everything I ran, light sessions too, it was 22% that day and 12% over the week.
 
