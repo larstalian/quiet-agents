@@ -39,7 +39,7 @@ Clone https://github.com/larstalian/quiet-agents to a temporary folder, read ski
 
 - Messages always get through right away, yours and your agents'. So do failed agents and the last one still working. Other reports wait 4 minutes at most.
 - An agent that messages another gets its answer right away. What the other says after that, while it's still working, waits for the first one's next turn, 5 minutes at most. This needs the 1-hour cache for subagents.
-- Claude Code prints a grey mark for each report that waits, which a plugin can't prevent. A line above the prompt says how many are waiting.
+- A report that waits is in the conversation already. Claude reads it on its next turn, and a line above the prompt says how many are waiting. Pauses aren't shown in the terminal; Ctrl+O shows them.
 - With `claude -p` nothing waits.
 - Tested with Claude Code 2.1.358 on macOS.
 

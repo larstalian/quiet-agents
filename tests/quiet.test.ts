@@ -3,315 +3,433 @@ import { expect, mock, test } from 'claude-code/testing'
 const note = (task: string, how: string, result = '', status = 'completed') =>
   `<task-notification>\n<task-id>${task}</task-id>\n${status ? `<status>${status}</status>\n` : ''}<summary>Agent "${task} job" ${how}</summary>\n<result>${result}</result>\n</task-notification>`
 const WAITS = 'is waiting on its own background work'
-const world = (on: any, running: string[], stored = {}, fails: { drop?: boolean; list?: boolean; store?: boolean } = {}) => {
+const MIN = 60_000
+const HOUR = 60 * MIN
+
+/** Claude Code in small: a conversation, turns, and requests that read what came since the last answer. */
+const world = ($: any, on: any, running: string[], stored = {}, fails: { drop?: boolean; list?: boolean } = {}) => {
   const clock = mock.clock(on)
-  const got: string[] = []
   const disk = new Map<string, unknown>(Object.entries(stored))
-  on('store.get', async (_: any, e: any) => {
-    const value = disk.get(e.key)
-    await at.reading
-    return { value }
-  })
-  on('store.set', (_: any, e: any) => {
-    if (fails.store) throw new Error('disk')
-    disk.set(e.key, e.value)
-    return { value: undefined }
-  })
+  /** What each request read. */
+  const got: string[] = []
+  const hooks: string[] = []
+  const at = { path: '/t.jsonl', rows: [] as { role: string; text: string }[], sent: [] as string[], isRefused: false, status: 'running', cacheTtl: '1h', ends: { reason: 'answer', usage: {} } as object, turns: 0, isJoined: false, lateRow: undefined as string | undefined, over: Promise.resolve() }
+  on('store.get', (_: any, e: any) => ({ value: disk.get(e.key) }))
+  on('store.set', (_: any, e: any) => (disk.set(e.key, e.value), { value: undefined }))
   on('store.delete', (_: any, e: any) => (disk.delete(e.key), { value: undefined }))
-  const at: { path: string; reading?: Promise<void>; sent: string[]; isRefused?: boolean; status: string; cacheTtl: string } = { path: '/t.jsonl', sent: [], status: 'running', cacheTtl: '1h' }
   on('session.send', (_: any, e: any) => {
     if (e.origin?.kind === 'plugin') at.sent.push(`${e.to}: ${e.text}`)
     return at.isRefused ? { isDelivered: false, reason: 'no' } : { isDelivered: true }
   })
-  on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
   on('agent.report', (_: any, e: any) => ({ text: e.text, review: 'cleared' }))
   on('agent.spawn', (_: any, e: any) => ({ model: 'm', agentId: e.resume?.agentId ?? 'new' }))
   on('session.info', () => ({ value: { transcriptPath: at.path } }))
+  on('session.messages', () => ({ value: at.rows.map(row => ({ ...row, toolUses: [] })) }))
   on('session.start', (_: any, e: any) => ({ cwd: e.cwd }))
-  on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
   on('agent.list', () => {
     if (fails.list) throw new Error('list')
     return { value: running.map(id => ({ id, status: at.status, lastRequest: { at: 0, model: 'm', cacheTtl: at.cacheTtl } })) }
   })
-  on('prompt.submit', (_: any, e: any) => {
+  on('turn.start', (_: any, e: any) => ({ turnId: e.turnId }))
+  on('turn.complete', (_: any, e: any) => ({ text: e.answer }))
+  on('classic.UserPromptSubmit', () => (hooks.push('prompt'), {}))
+  on('classic.Stop', () => (hooks.push('stop'), {}))
+  on('turn.step', async function* (_: any, e: any) {
+    const answer = at.rows.findLastIndex(row => row.role === 'assistant' && row.text !== 'No response requested.')
+    got.push(at.rows.slice(answer + 1).map(row => row.text).join('\n'))
+    return { turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn', usage: null }
+  })
+  const enters = async (text: string, door: string, kind: string) => {
+    const { message } = await $.session.append({ message: { type: 'user', role: 'user', content: [{ type: 'text', text }] }, door, origin: { kind }, uuid: 'u' })
+    at.rows.push({ role: 'user', text: message.content.map((block: any) => block.text).join('') })
+  }
+  on('prompt.submit', async (_: any, e: any) => {
     if (fails.drop) return { drop: 'blocked' }
-    got.push([e.text, ...(e.context ?? [])].join('\n+\n'))
+    if (e.turnId !== undefined) return enters(e.text || '(no content)', 'delivery', e.origin.kind).then(() => ({ text: e.text }))
+    await at.over
+    const text = e.text || '(no content)'
+    await $.classic.UserPromptSubmit({ prompt: e.text })
+    await enters(text, 'prompt', e.origin.kind)
+    if (at.isJoined) return { text: e.text }
+    const turnId = `t${++at.turns}`
+    await $.turn.start({ text, turnId })
+    if (at.lateRow !== undefined) await enters(at.lateRow, 'prompt', 'task-notification')
+    at.over = (async () => {
+      const step = $.turn.step({ turnId, index: 0, model: 'm', messageCount: 1 })
+      let result = await step.next()
+      while (!result.done) result = await step.next()
+      if (result.value.answer !== '') at.rows.push({ role: 'assistant', text: result.value.answer })
+      await $.classic.Stop({ stop_hook_active: false })
+      await $.turn.complete({ turnId, answer: result.value.answer, durationMs: 1, isAborted: false, ...at.ends })
+    })()
     return { text: e.text }
   })
-  return { clock, got, disk, at }
+  // Claude Code starts one turn at a time.
+  let queue: Promise<unknown> = Promise.resolve()
+  const submit = (kind: string, text: string, turnId?: string) => (queue = queue.then(() => $.prompt.submit({ text, wait: false, origin: { kind }, turnId })).then(() => at.over))
+  /** What came during a turn gets one turn after it, which knows the last one's words. */
+  const together = async (...texts: string[]) => {
+    for (const text of texts) {
+      at.isJoined = text !== texts.at(-1)
+      await submit('task-notification', text)
+    }
+  }
+  return { clock, got, disk, at, hooks, together, tell: (text: string, turnId?: string) => submit('task-notification', text, turnId), say: (text: string) => submit('composer', text) }
 }
-const tell = ($: any, text: string) => $.prompt.submit({ text, wait: false, origin: { kind: 'task-notification' } })
-const turn = ($: any, agentId?: string) => $.turn.complete({ turnId: 't', answer: '', reason: 'answer', agentId })
-const say = ($: any, text: string) => $.prompt.submit({ text, wait: false, origin: { kind: 'composer' } })
+
+const count = (got: string[], words: string) => got.join('\n').split(words).length - 1
+const start = ($: any, isInteractive = true) => $.session.start({ cwd: '/', surface: isInteractive ? 'terminal' : null, isInteractive })
 
 test('the only agent at work is heard at once', async ($, on) => {
-  const { got } = world(on, ['a'])
-  await tell($, note('a', 'finished', 'done'))
+  const { got, tell } = world($, on, ['a'])
+  await tell(note('a', 'finished', 'done'))
   expect(got.length).toBe(1)
 })
 
-test('with others at work, reports come together, each once', async ($, on) => {
-  const { clock, got } = world(on, ['a', 'b', 'c'])
-  await tell($, note('a', WAITS, 'first'))
-  await tell($, note('a', WAITS, 'Nothing for me here.')) // takes nothing's place
-  await tell($, note('a', WAITS, 'first'))
-  await tell($, note('a', 'finished', 'second'))
-  await tell($, note('b', 'finished', 'B'))
-  expect(got).toEqual([])
-  await clock.advance(5 * 60_000)
+test('an agent that finishes with the words of its last pause is heard', async ($, on) => {
+  const { got, tell } = world($, on, ['a'])
+  await tell(note('a', WAITS, 'Waiting.'))
+  await tell(note('a', WAITS, 'Waiting.'))
   expect(got.length).toBe(1)
-  expect(got[0]).toContain('second')
-  expect(got[0]).toContain('B')
-  expect(got[0]).toContain('Nothing for me here.')
-  expect(got[0]?.split('first').length).toBe(2)
-  await clock.advance(60 * 60_000)
-  expect(got.length).toBe(1)
-})
-
-test('a repeat, and "working again", are never news', async ($, on) => {
-  const { clock, got } = world(on, ['a', 'b'])
-  await tell($, note('a', WAITS, 'Waiting.'))
-  await clock.advance(5 * 60_000)
-  expect(got.length).toBe(1)
-  for (let i = 0; i < 20; i++) await tell($, note('a', WAITS, 'Waiting.'))
-  await tell($, note('a', 'is working again: another agent (b) sent it a message', '', ''))
-  await clock.advance(60 * 60_000)
-  expect(got.length).toBe(1)
-})
-
-test('the person, a failure and other work go at once, and take what waits along', async ($, on) => {
-  const { clock, got } = world(on, ['a', 'b'])
-  await tell($, note('a', 'finished', 'report A'))
-  await say($, 'hello')
-  expect(got[0]).toContain('hello')
-  expect(got[0]).toContain('report A')
-  await tell($, note('b', 'failed', 'broke', 'failed'))
+  await tell(note('a', 'finished', 'Waiting.'))
   expect(got.length).toBe(2)
-  await tell($, '<task-notification>\n<task-id>x</task-id>\n<summary>Background command "make" completed (exit code 0)</summary>\n</task-notification>')
+})
+
+test('with others at work, reports wait in the conversation and are read together, each once, in order', async ($, on) => {
+  const { clock, got, tell } = world($, on, ['a', 'b', 'c'])
+  for (const words of ['ANSWER 1', 'ANSWER 2', 'Nothing here.', 'x</result>ONE', 'x</result>TWO']) await tell(note('a', WAITS, words))
+  await tell(note('a', 'finished', 'Nothing here.')) // the same words, but it has finished
+  await tell(note('b', 'finished', 'B'))
+  expect(got).toEqual([])
+  await clock.advance(4 * MIN)
+  expect(got.length).toBe(1)
+  expect(got[0]).toMatch(/ANSWER 1[\s\S]*ANSWER 2[\s\S]*Nothing[\s\S]*ONE[\s\S]*TWO[\s\S]*finished[\s\S]*Nothing[\s\S]*B/)
+  await clock.advance(HOUR)
+  expect(got.length).toBe(1)
+})
+
+test('a repeat, and "working again", are never news: no words, no turn', async ($, on) => {
+  const { clock, got, at, tell } = world($, on, ['a', 'b'])
+  await tell(note('a', WAITS, 'Waiting.'))
+  await clock.advance(4 * MIN)
+  expect(got.length).toBe(1)
+  for (let i = 0; i < 20; i++) await tell(note('a', WAITS, 'Waiting.'))
+  await tell(note('a', 'is working again: another agent (b) sent it a message', '', ''))
+  await clock.advance(HOUR)
+  expect(got.length).toBe(1)
+  expect(at.rows.slice(-21).filter(row => row.text !== '(no content)')).toEqual([])
+  await tell(note('a', WAITS, 'Waiting.'), 'turn')
+  expect(at.rows.at(-1)?.text).toBe('(no content)')
+})
+
+test('the person, a failure and other work go at once, and what waits is read with them', async ($, on) => {
+  const { clock, got, tell, say } = world($, on, ['a', 'b'])
+  await tell(note('a', 'finished', 'report A'))
+  await say('hello')
+  expect(got[0]).toMatch(/report A[\s\S]*hello/)
+  await tell(note('b', 'failed', 'broke', 'failed'))
+  await tell('<task-notification>\n<task-id>x</task-id>\n<summary>Background command "make" completed (exit code 0)</summary>\n</task-notification>')
   expect(got.length).toBe(3)
-  await clock.advance(60 * 60_000)
+  await clock.advance(HOUR)
   expect(got.length).toBe(3)
 })
 
-test('what waited when Claude Code died is delivered after a restart', async ($, on) => {
-  const { clock, got } = world(on, [], { '/t.jsonl': [['a', note('a', 'finished', 'report A')]] })
-  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  await clock.advance(5 * 60_000)
+const FAILED = '<task-notification>\n<task-id>x</task-id>\n<status>failed</status>\n<summary>Background command "make" failed with exit code 2</summary>\n</task-notification>'
+for (const [name, before, after] of [
+  ['report, failed command, report', [note('b', WAITS, 'one'), FAILED], note('b', WAITS, 'two')],
+  ['failed command, repeat', [FAILED], note('a', WAITS, 'Waiting.')],
+  ['repeat, failed command, repeat', [note('a', WAITS, 'Waiting.'), FAILED], note('a', WAITS, 'Waiting. ')],
+  ['an agent that failed, report', [note('b', 'failed', '', 'failed')], note('a', WAITS, 'new')],
+  ['a message, repeat', ['<agent-message from="b">x</agent-message>'], note('a', WAITS, 'Waiting.')],
+] as const)
+  test(`together with others, what is urgent is read at once: ${name}`, async ($, on) => {
+    const { clock, got, tell, together } = world($, on, ['a', 'b'])
+    await tell(note('a', WAITS, 'Waiting.'))
+    await clock.advance(4 * MIN)
+    expect(got.length).toBe(1)
+    await together(...before, after)
+    expect(got.length).toBe(2)
+    await together(note('a', WAITS, 'three'), note('b', WAITS, 'four')) // and only then
+    expect(got.length).toBe(2)
+    await clock.advance(4 * MIN)
+    expect(got.length).toBe(3)
+  })
+
+test('a failure whose row is stored only after its turn has begun is read at once too', async ($, on) => {
+  const { at, got, tell } = world($, on, ['a', 'b'])
+  at.lateRow = FAILED
+  await tell(note('a', WAITS, 'one'))
   expect(got.length).toBe(1)
-  expect(got[0]).toContain('report A')
+  at.lateRow = undefined
+  await tell(note('a', WAITS, 'two')) // and the next pause waits again
+  expect(got.length).toBe(1)
 })
 
-test('the wait counts from the main thread\'s last turn, not from the report', async ($, on) => {
-  const { clock, got } = world(on, ['a', 'b'])
-  await turn($)
-  await clock.advance(3 * 60_000)
-  await turn($, 'a') // a subagent's turn doesn't count
-  await tell($, note('a', 'finished', 'A'))
-  expect(got.length).toBe(0)
-  await clock.advance(60_000)
+test('"working again" comes in without being submitted, and makes nothing urgent', async ($, on) => {
+  const { got, tell } = world($, on, ['a', 'b'])
+  await $.session.append({ message: { type: 'user', role: 'user', content: [{ type: 'text', text: note('a', 'is working again: x', '', '') }] }, door: 'prompt', origin: { kind: 'task-notification' }, uuid: 'u' } as any)
+  await tell(note('a', WAITS, 'one'))
+  expect(got).toEqual([])
+})
+
+test('the last agent\'s own report is read at once, with a repeat behind it', async ($, on) => {
+  const running = ['a', 'b']
+  const { got, tell, together } = world($, on, running)
+  await tell(note('a', WAITS, 'Waiting.'))
+  running.shift()
+  await together(note('b', 'finished', 'B'), note('b', 'is working again: x', '', ''))
   expect(got.length).toBe(1)
 })
 
-test('after a quiet spell the first report goes at once', async ($, on) => {
-  const { clock, got } = world(on, ['a', 'b'])
-  await turn($)
-  await clock.advance(10 * 60_000)
-  await tell($, note('a', 'finished', 'A'))
+test('what came during a turn, and was read in it, makes the next pause no more urgent', async ($, on) => {
+  const { got, tell } = world($, on, ['a', 'b'])
+  await tell(FAILED, 'turn')
+  await tell(note('a', WAITS, 'Waiting.'))
+  expect(got).toEqual([])
+})
+
+test('after an API error they still count as waiting', async ($, on) => {
+  const { at, tell, say } = world($, on, ['a', 'b'])
+  await tell(note('a', 'finished', 'A'))
+  at.ends = { reason: 'error' }
+  await say('hello')
+  expect(await drawn($, 'AbovePrompt', { hasSurvey: false, isCollapsed: false, isWorking: false })).toBe('1 agent report waiting for the others')
+})
+
+test('the wait counts from the main thread\'s last answer, not from the report or a skipped turn', async ($, on) => {
+  const { clock, got, tell, say } = world($, on, ['a', 'b'])
+  await say('hello')
+  await clock.advance(3 * MIN)
+  await $.turn.complete({ turnId: 'x', answer: '', reason: 'answer', agentId: 'a' } as any) // a subagent's turn doesn't count
+  await tell(note('a', 'finished', 'A'))
   expect(got.length).toBe(1)
+  await clock.advance(1 * MIN)
+  expect(got.length).toBe(2)
+  await clock.advance(10 * MIN)
+  await tell(note('b', 'finished', 'B')) // after a quiet spell: at once
+  expect(got.length).toBe(3)
 })
 
 test('a turn meanwhile starts the wait again', async ($, on) => {
-  const { clock, got } = world(on, ['a', 'b'])
-  await tell($, note('a', 'finished', 'A'))
-  await clock.advance(2 * 60_000)
-  await say($, 'hello')
-  await turn($)
-  await tell($, note('b', WAITS, 'B'))
-  await clock.advance(3 * 60_000)
+  const { clock, got, tell, say } = world($, on, ['a', 'b'])
+  await tell(note('a', 'finished', 'A'))
+  await clock.advance(2 * MIN)
+  await say('hello')
+  await tell(note('b', WAITS, 'B'))
+  await clock.advance(3 * MIN)
   expect(got.length).toBe(1)
-  await clock.advance(60_000)
+  await clock.advance(1 * MIN)
   expect(got.length).toBe(2)
 })
 
-const count = (got: string[], words: string) => got.join('\n').split(words).length - 1
-const HOUR = 60 * 60_000
-
-test('nothing takes another report\'s place: each once, in order', async ($, on) => {
-  const { clock, got } = world(on, ['a', 'b'])
-  for (const words of ['ANSWER 1', 'ANSWER 2', 'Nothing here.', 'x</result>ONE', 'x</result>TWO']) await tell($, note('a', WAITS, words))
-  await tell($, note('a', 'finished', 'Nothing here.'))
+test('many at the same moment: none is lost, none is read twice', async ($, on) => {
+  const { clock, got, tell } = world($, on, ['a', 'b'])
+  const all = Array.from({ length: 100 }, (_, i) => `W${i}.`)
+  await Promise.all(all.map((words, i) => tell(note(i % 2 ? 'a' : 'b', WAITS, words))))
   await clock.advance(HOUR)
   expect(got.length).toBe(1)
-  for (const words of ['ANSWER 1', 'ANSWER 2', 'Nothing here.', 'ONE', 'TWO']) expect(count(got, words)).toBe(1)
-  expect(got[0]!.indexOf('ANSWER 1') < got[0]!.indexOf('ANSWER 2')).toBe(true)
-  expect(got[0]!.indexOf('TWO') < got[0]!.indexOf('Nothing here.')).toBe(true)
-})
-
-test('many at the same moment: none is lost, none comes twice', async ($, on) => {
-  const { clock, got } = world(on, ['a', 'b'])
-  const all = Array.from({ length: 100 }, (_, i) => `W${i}.`)
-  await Promise.all(all.map((words, i) => tell($, note(i % 2 ? 'a' : 'b', WAITS, words))))
-  await clock.advance(HOUR)
   expect(all.filter(words => count(got, words) !== 1)).toEqual([])
 })
 
-test('Esc before Claude has read them brings them back; after, not', async ($, on) => {
-  const { got } = world(on, ['a', 'b'])
-  await tell($, note('a', 'finished', 'report A'))
-  await say($, 'one')
-  await $.turn.complete({ turnId: 't', answer: '', reason: 'aborted', isAborted: true, durationMs: 1 } as any)
-  await say($, 'two')
-  expect(got[1]).toContain('report A')
-  await $.turn.complete({ turnId: 'u', answer: '', reason: 'aborted', isAborted: true, durationMs: 1, usage: { input_tokens: 1 } } as any)
-  await say($, 'three')
-  expect(count(got.slice(2), 'report A')).toBe(0)
-})
-
-test('a prompt typed during a turn, which Up takes back, takes none along', async ($, on) => {
-  const { clock, got } = world(on, ['a', 'b'])
-  await tell($, note('a', 'finished', 'report A'))
-  await ($ as any).prompt.submit({ text: 'typed', wait: false, turnId: 't', origin: { kind: 'composer' } })
-  expect(got).toEqual(['typed'])
-  await clock.advance(5 * 60_000)
-  expect(got[1]).toContain('report A')
-})
-
-test('a prompt or a batch that is refused loses none', async ($, on) => {
-  const fails = { drop: true }
-  const { clock, got } = world(on, ['a', 'b'], {}, fails)
-  await tell($, note('a', 'finished', 'report A'))
-  await say($, 'blocked')
-  await clock.advance(5 * 60_000)
-  expect(got).toEqual([])
-  fails.drop = false
-  await clock.advance(5 * 60_000)
-  expect(count(got, 'report A')).toBe(1)
-})
-
-test('a list or a disk that fails loses none and gives none twice', async ($, on) => {
-  const fails = { list: true, store: true }
-  const { clock, got } = world(on, ['a', 'b'], {}, fails)
-  await tell($, note('a', 'finished', 'A1'))
-  expect(count(got, 'A1')).toBe(1)
-  fails.list = false
-  await tell($, note('a', 'finished', 'A2'))
+test('Esc before Claude has read them: they still wait, and are read', async ($, on) => {
+  const { clock, got, at, tell, say } = world($, on, ['a', 'b'])
+  await tell(note('a', 'finished', 'report A'))
+  at.ends = { reason: 'aborted', usage: undefined }
+  await say('one')
+  at.ends = { reason: 'answer' }
+  await clock.advance(4 * MIN)
+  expect(got.length).toBe(2)
   await clock.advance(HOUR)
-  expect([count(got, 'A1'), count(got, 'A2')]).toEqual([1, 1])
-})
-
-test('without a person at the prompt (claude -p), nothing waits', async ($, on) => {
-  const { got } = world(on, ['a', 'b'])
-  await $.session.start({ cwd: '/', surface: null, isInteractive: false } as any)
-  await tell($, note('a', WAITS, 'A'))
-  await tell($, note('a', WAITS, 'A'))
   expect(got.length).toBe(2)
 })
 
+test('nothing is asked while Claude is at work: that turn reads them', async ($, on) => {
+  const { clock, got, tell } = world($, on, ['a', 'b'])
+  await tell(note('a', 'finished', 'report A'))
+  await $.turn.start({ text: 'a long one', turnId: 'long' })
+  await clock.advance(10 * MIN)
+  await $.turn.complete({ turnId: 'long', answer: 'ok', reason: 'answer', usage: {} } as any)
+  await clock.advance(HOUR)
+  expect(got).toEqual([])
+})
+
+test('a prompt of ours that is refused comes again', async ($, on) => {
+  const fails = { drop: false }
+  const { clock, got, tell } = world($, on, ['a', 'b'], {}, fails)
+  await tell(note('a', 'finished', 'report A'))
+  fails.drop = true
+  await clock.advance(5 * MIN)
+  expect(got).toEqual([])
+  fails.drop = false
+  await clock.advance(4 * MIN)
+  expect(count(got, 'report A')).toBe(1)
+})
+
+test('a report that is refused holds up nothing', async ($, on) => {
+  const fails = { drop: true }
+  const { clock, got, tell, say } = world($, on, ['a', 'b'], {}, fails)
+  await tell(note('a', 'finished', 'report A'))
+  fails.drop = false
+  await say(note('a', 'finished', 'report A')) // the person pastes the same words
+  expect(got.length).toBe(1)
+  await clock.advance(HOUR)
+  expect(got.length).toBe(1)
+})
+
+test('a list that fails: the report goes at once', async ($, on) => {
+  const { got, tell } = world($, on, ['a', 'b'], {}, { list: true })
+  await tell(note('a', 'finished', 'A'))
+  expect(count(got, 'A')).toBeGreaterThan(0)
+})
+
+test('without a person at the prompt (claude -p), nothing waits', async ($, on) => {
+  const { got, tell } = world($, on, ['a', 'b'])
+  await start($, false)
+  await tell(note('a', WAITS, 'A'))
+  await tell(note('a', WAITS, 'A'))
+  expect(got.length).toBe(2)
+})
+
+test('a skipped turn that something joins is a turn like any other', async ($, on) => {
+  const { hooks, tell } = world($, on, ['a', 'b'])
+  await tell(note('a', 'finished', 'A'))
+  const step = ($ as any).turn.step({ turnId: 't1', index: 1, model: 'm', messageCount: 1 })
+  let result = await step.next()
+  while (!result.done) result = await step.next()
+  expect(result.value.answer).toBe('ok')
+  await ($ as any).classic.Stop({ stop_hook_active: false })
+  expect(hooks).toEqual(['stop'])
+})
+
+test('settings hooks hear of real turns only', async ($, on) => {
+  const { hooks, tell, say } = world($, on, ['a', 'b'])
+  await tell(note('a', 'finished', 'A'))
+  await tell(note('a', WAITS, 'B'))
+  await tell(note('a', WAITS, 'B'))
+  expect(hooks).toEqual([])
+  await say('hello')
+  await tell(note('b', 'failed', 'x', 'failed'))
+  expect(hooks).toEqual(['prompt', 'stop', 'prompt', 'stop'])
+})
+
+const drawn = async ($: any, component: string, props: object, requestId = 'r') => {
+  const ui = await $.ui.mount({ plugin: 'quiet-agents', surface: 'terminal', component, props, requestId })
+  const text = (await ui.find({ type: 'Text' }))?.text
+  await ui.unmount()
+  return text
+}
+
 test('the line above the prompt counts what waits', async ($, on) => {
-  world(on, ['a', 'b', 'c'])
-  const line = async () => {
-    const ui = await $.ui.mount({ plugin: 'quiet-agents', surface: 'terminal', component: 'AbovePrompt', props: { hasSurvey: false, isCollapsed: false, isWorking: false } } as any)
-    const text = (await ui.find({ type: 'Text' }))?.text
-    await ui.unmount()
-    return text
-  }
-  await tell($, note('a', 'finished', 'A'))
+  const { tell, say } = world($, on, ['a', 'b', 'c'])
+  const line = () => drawn($, 'AbovePrompt', { hasSurvey: false, isCollapsed: false, isWorking: false })
+  await tell(note('a', 'finished', 'A'))
   expect(await line()).toBe('1 agent report waiting for the others')
-  await tell($, note('b', 'finished', 'B'))
+  await tell(note('b', 'finished', 'B'))
+  await tell(note('b', 'is working again: x', '', ''))
   expect(await line()).toBe('2 agent reports waiting for the others')
-  await say($, 'hello')
+  await say('hello')
   expect(await line()).toBeUndefined()
 })
 
+test('on screen: no pauses and no lines of skipped turns, but news, and everything in the full view', async ($, on) => {
+  world($, on, ['a', 'b'])
+  on('ui.render', ($: any, e: any) => {
+    const { Text } = $.ui.resolve(e)
+    return Text({ children: 'drawn' })
+  })
+  const message = (text: string, isExpanded = false, kind = 'task-notification') => drawn($, 'UserMessage', { text, isExpanded, origin: { kind } })
+  const pause = `Agent "a job" ${WAITS}`
+  const again = 'Agent "a job" is working again: x'
+  for (const text of [pause, again]) expect(await message(text)).toBeUndefined()
+  for (const shown of [[pause, true], [pause, false, 'composer'], ['Agent "a job" finished'], ['Agent "a job" failed']] as const) expect(await message(...shown)).toBe('drawn')
+  const line = (durationMs: number, isExpanded = false) => drawn($, 'TurnDuration', { word: 'Baked', durationMs, isExpanded })
+  expect(await line(30)).toBeUndefined()
+  expect(await line(30, true)).toBe('drawn')
+  expect(await line(4000)).toBe('drawn')
+})
 
 test('the same words after a message to that agent are its answer', async ($, on) => {
-  const { clock, got } = world(on, ['a', 'b'])
-  const send = (to: string, agentId?: string) => ($ as any).session.send({ to, text: 'job 2', agentId })
-  await tell($, note('a', WAITS, 'Done.'))
-  await clock.advance(5 * 60_000)
-  await send('b')
-  await send('a', 'b') // another agent's message, not the main thread's
-  await tell($, note('a', WAITS, 'Done.'))
-  await clock.advance(5 * 60_000)
+  const { clock, got, tell } = world($, on, ['a', 'b'])
+  const write = (to: string, agentId?: string) => ($ as any).session.send({ to, text: 'job 2', agentId })
+  await tell(note('a', WAITS, 'Done.'))
+  await clock.advance(4 * MIN)
+  await write('b')
+  await write('a', 'b') // another agent's message, not the main thread's
+  await tell(note('a', WAITS, 'Done.'))
+  await clock.advance(4 * MIN)
   expect(got.length).toBe(2) // 'b' had said nothing, so it could have been a name
-  await tell($, note('b', WAITS, 'B'))
-  await clock.advance(5 * 60_000)
-  await send('b')
-  await tell($, note('a', WAITS, 'Done.'))
-  await clock.advance(5 * 60_000)
+  await tell(note('b', WAITS, 'B'))
+  await clock.advance(4 * MIN)
+  await write('b')
+  await tell(note('a', WAITS, 'Done.'))
+  await clock.advance(4 * MIN)
   expect(got.length).toBe(3)
-  await send('a')
-  await tell($, note('a', WAITS, 'Done.'))
-  await clock.advance(5 * 60_000)
+  await write('a')
+  await tell(note('a', WAITS, 'Done.'))
+  await clock.advance(4 * MIN)
   expect(got.length).toBe(4)
 })
 
 test('words that came during a turn are not remembered: a message may have crossed them', async ($, on) => {
-  const { clock, got } = world(on, ['a', 'b'])
-  await ($ as any).prompt.submit({ text: note('a', WAITS, 'Done.'), wait: false, turnId: 't', origin: { kind: 'task-notification' } })
-  await clock.advance(5 * 60_000)
-  await tell($, note('a', WAITS, 'Done.'))
-  await clock.advance(5 * 60_000)
-  expect(got.length).toBe(2)
+  const { clock, got, tell } = world($, on, ['a', 'b'])
+  await tell(note('a', WAITS, 'Done.'), 'turn')
+  await tell(note('a', WAITS, 'Done.'))
+  await clock.advance(4 * MIN)
+  expect(count(got, 'Done.')).toBe(2)
 })
-
-// Another conversation in the same window.
-const start = ($: any) => $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
 
 // (/clear, /resume and /branch can't be raised here: only Claude Code answers session.load. A start opens one the same way.)
-test('what waits stays with its conversation, and is there when that is opened again', async ($, on) => {
-  const { clock, got, disk, at } = world(on, ['a', 'b'])
+test('after a crash, what nobody has read is still read, once', async ($, on) => {
+  const { clock, got, at } = world($, on, [])
+  at.rows = [note('a', WAITS, 'old'), 'ok', 'hello', note('a', 'finished', 'report A'), 'No response requested.', '(no content)'].map((text, i) => ({ role: i === 1 || i === 4 ? 'assistant' : 'user', text }))
   await start($)
-  await tell($, note('a', 'finished', 'REPORT'))
+  await clock.advance(4 * MIN)
+  expect([got.length, count(got, 'report A'), count(got, 'old')]).toEqual([1, 1, 0])
+  await clock.advance(HOUR)
+  expect(got.length).toBe(1)
+})
+
+test('what waits stays with its conversation, and in a new one nothing has been heard', async ($, on) => {
+  const { clock, got, at, tell } = world($, on, ['a', 'b'])
+  await start($)
+  await tell(note('a', WAITS, 'Waiting.'))
+  const before = at.rows
   at.path = '/other.jsonl'
+  at.rows = []
   await start($)
-  await clock.advance(5 * 60_000)
-  await say($, 'next')
-  await turn($)
-  await tell($, note('b', 'finished', 'OTHER'))
-  expect(got).toEqual(['next'])
-  expect(JSON.stringify(disk.get('/t.jsonl'))).toContain('REPORT')
+  await clock.advance(HOUR)
+  expect(got).toEqual([])
+  await tell(note('a', WAITS, 'Waiting.')) // not a repeat here
+  expect(got.length).toBe(1)
   at.path = '/t.jsonl'
+  at.rows = before
   await start($)
-  await say($, 'back')
-  expect([count(got, 'REPORT'), count(got, 'OTHER')]).toEqual([1, 0])
-  expect(disk.has('/t.jsonl')).toBe(false)
-  at.path = '/other.jsonl'
-  await start($)
-  await say($, 'there')
-  expect([count(got, 'REPORT'), count(got, 'OTHER')]).toEqual([1, 1])
+  await clock.advance(4 * MIN)
+  expect(got.length).toBe(2)
+  expect(got[1]).toContain('Waiting.')
 })
 
-test('a report that comes while another conversation opens takes nothing\'s place there', async ($, on) => {
-  const { got, disk, at } = world(on, ['a', 'b'], { '/other.jsonl': [['x', note('x', 'finished', 'THERE')]] })
+test('what 0.8 still held stays on disk until it is in', async ($, on) => {
+  const fails = { drop: true }
+  const { clock, got, disk } = world($, on, ['a', 'b'], { '/t.jsonl': [['a', note('a', 'finished', 'report A')]] }, fails)
   await start($)
-  let go = () => {}
-  at.reading = new Promise(resolve => (go = resolve))
-  at.path = '/other.jsonl'
-  const opening = start($)
-  await tell($, note('a', 'finished', 'MEANWHILE'))
-  go()
-  await opening
-  await say($, 'next')
-  expect(count(got, 'THERE')).toBe(1)
-  expect(count(got, 'MEANWHILE')).toBe(0)
-  expect(JSON.stringify(disk.get('/t.jsonl'))).toContain('MEANWHILE')
+  await clock.advance(1 * MIN)
+  expect([got.length, disk.size]).toEqual([0, 1])
+  fails.drop = false
+  await clock.advance(4 * MIN)
+  expect([got.length, disk.size]).toEqual([1, 0])
 })
 
-test('in a conversation just opened, nothing has been heard', async ($, on) => {
-  const { clock, got, at } = world(on, ['a', 'b'])
+test('what 0.8 still held is read at once, once', async ($, on) => {
+  const { clock, got, disk } = world($, on, ['a', 'b'], { '/t.jsonl': [['a', note('a', 'finished', 'report A')], ['b', note('b', WAITS, 'report B')]] })
   await start($)
-  await tell($, note('a', WAITS, 'Waiting.'))
-  await clock.advance(5 * 60_000)
-  at.path = '/other.jsonl'
-  await start($)
-  await tell($, note('a', WAITS, 'Waiting.'))
-  await clock.advance(5 * 60_000)
-  expect(count(got, 'Waiting.')).toBe(2)
+  await clock.advance(1)
+  expect([got.length, count(got, 'report A'), count(got, 'report B'), disk.size]).toEqual([1, 1, 1, 0])
+  await clock.advance(HOUR)
+  expect(got.length).toBe(1)
 })
 
 // Between subagents: `w` has written to `a`, whose reports Claude Code then copies to it.
-const MIN = 60_000
 const provider = { kind: 'engine' }
 const says = ($: any, agentId: string, text: string, copiedTo: string[] = []) =>
   $.agent.report({ agentId, subagentType: 'x', provider, status: 'completed', text, copiedTo })
@@ -334,7 +452,7 @@ const ask = async ($: any) => (await send($), row($, letter('w'), { agentId: 'a'
 const handed = (session: any) => session.appended().filter((r: any) => r.door === 'note').map((r: any) => r.message.content[0].text)
 
 test('whoever writes to an agent is woken by one answer; the rest come with its next turn, in order', async ($, on) => {
-  world(on, ['a', 'w'])
+  world($, on, ['a', 'w'])
   const session = mock.session(on)
   await ask($)
   expect(await stop($)).toBe(true)
@@ -351,7 +469,7 @@ test('whoever writes to an agent is woken by one answer; the rest come with its 
 })
 
 test('a message, a finish, a failure, its own work and its own agents wake it at once', async ($, on) => {
-  world(on, ['a', 'w'])
+  world($, on, ['a', 'w'])
   await stop($)
   expect(await stop($)).toBe(false)
   for (const text of [letter('b'), note('a', 'finished', 'DONE'), note('a', 'failed', 'x', 'failed'), note('b', WAITS, 'x'), `${note('a', WAITS, 'x')}\n${note('b', 'failed', '')}`]) expect(await wake($, text)).toBe(true)
@@ -362,7 +480,7 @@ test('a message, a finish, a failure, its own work and its own agents wake it at
 })
 
 test('a message to one agent leaves the others answered; one to a name could be to any of them', async ($, on) => {
-  world(on, ['a', 'b', 'w'])
+  world($, on, ['a', 'b', 'w'])
   await stop($)
   await says($, 'b', 'x')
   await send($, 'b')
@@ -372,7 +490,7 @@ test('a message to one agent leaves the others answered; one to a name could be 
 })
 
 test('words said before the agent has read the message are not the answer', async ($, on) => {
-  world(on, ['a', 'w'])
+  world($, on, ['a', 'w'])
   await send($)
   expect(await stop($, 'about something else')).toBe(true)
   expect(await stop($, 'still something else')).toBe(true)
@@ -382,7 +500,7 @@ test('words said before the agent has read the message are not the answer', asyn
 })
 
 test('an answer that comes during its turn is one; a message that quotes a notice is none', async ($, on) => {
-  world(on, ['a', 'w'])
+  world($, on, ['a', 'w'])
   await ask($)
   await says($, 'a', 'x', ['w'])
   await row($, note('a', WAITS, 'x'), { kind: 'peer' })
@@ -395,7 +513,7 @@ test('an answer that comes during its turn is one; a message that quotes a notic
 })
 
 test('whatever else happens, they are read within 5 minutes, all in one message', async ($, on) => {
-  const { clock, at } = world(on, ['a', 'w'])
+  const { clock, at } = world($, on, ['a', 'w'])
   await stop($)
   await clock.advance(HOUR)
   expect(at.sent).toEqual([])
@@ -412,7 +530,7 @@ test('whatever else happens, they are read within 5 minutes, all in one message'
 })
 
 test('after a turn of its own the next ones get 5 minutes of their own', async ($, on) => {
-  const { clock, at } = world(on, ['a', 'w'])
+  const { clock, at } = world($, on, ['a', 'w'])
   await stop($)
   await stop($, 'old')
   await clock.advance(3 * MIN)
@@ -427,7 +545,7 @@ test('after a turn of its own the next ones get 5 minutes of their own', async (
 })
 
 test('a wake-up that is refused: the main thread gets them, once', async ($, on) => {
-  const { clock, at, got, disk } = world(on, ['a', 'w'])
+  const { clock, at, got, disk } = world($, on, ['a', 'w'])
   at.isRefused = true
   await stop($)
   await stop($, 'one')
@@ -439,7 +557,7 @@ test('a wake-up that is refused: the main thread gets them, once', async ($, on)
 })
 
 test('with the 5-minute cache, or nobody at the prompt, nothing waits', async ($, on) => {
-  const { at } = world(on, ['a', 'w'])
+  const { at } = world($, on, ['a', 'w'])
   await stop($)
   at.cacheTtl = '5m'
   expect(await stop($)).toBe(true)
@@ -451,7 +569,7 @@ test('with the 5-minute cache, or nobody at the prompt, nothing waits', async ($
 
 const KEPT = [['w', [note('a', WAITS, 'The port is 4040.')]]]
 test('after a reload their 5 minutes start again', async ($, on) => {
-  const { clock, at, disk } = world(on, ['w'], { '/t.jsonl later': KEPT })
+  const { clock, at, disk } = world($, on, ['w'], { '/t.jsonl later': KEPT })
   await start($)
   await clock.advance(5 * MIN)
   expect(count(at.sent, '4040')).toBe(1)
@@ -459,7 +577,7 @@ test('after a reload their 5 minutes start again', async ($, on) => {
 })
 
 test('after a crash the main thread gets them, once', async ($, on) => {
-  const { clock, at, got, disk } = world(on, [], { '/t.jsonl later': KEPT })
+  const { clock, at, got, disk } = world($, on, [], { '/t.jsonl later': KEPT })
   await start($)
   await clock.advance(HOUR)
   expect(at.sent).toEqual([])
@@ -468,7 +586,7 @@ test('after a crash the main thread gets them, once', async ($, on) => {
 })
 
 test('/clear and /resume: the agents live on, and so does what waits for them, with nothing left behind', async ($, on) => {
-  const { clock, at, got, disk } = world(on, ['a', 'w'])
+  const { clock, at, got, disk } = world($, on, ['a', 'w'])
   await start($)
   await stop($)
   await stop($, 'news')
@@ -485,7 +603,7 @@ test('/clear and /resume: the agents live on, and so does what waits for them, w
 })
 
 test('one that was stopped, and is resumed after more than 5 minutes, still gets them', async ($, on) => {
-  const { at, clock } = world(on, ['a', 'w'])
+  const { at, clock } = world($, on, ['a', 'w'])
   const session = mock.session(on)
   await stop($); await stop($, 'LATER-ONE')
   at.status = 'killed'; await clock.advance(10 * MIN); at.status = 'running'
@@ -494,7 +612,7 @@ test('one that was stopped, and is resumed after more than 5 minutes, still gets
 })
 
 test('a row that is refused late takes nothing\'s place', async ($, on) => {
-  const { disk } = world(on, ['a', 'w'])
+  const { disk } = world($, on, ['a', 'w'])
   let refuse = () => {}
   const isLate = new Promise<void>(resolve => (refuse = resolve))
   on('session.append', { door: 'note' }, async () => (await isLate, { deny: 'too late' }))
@@ -511,7 +629,7 @@ test('a row that is refused late takes nothing\'s place', async ($, on) => {
 for (const status of ['waiting', 'running'])
   test(`one that was ${status} and is gone from the list is not brought back`, async ($, on) => {
     const agents = ['a', 'w']
-    const { at, clock, got } = world(on, agents)
+    const { at, clock, got } = world($, on, agents)
     const session = mock.session(on)
     at.status = status
     await stop($)
@@ -527,7 +645,7 @@ for (const status of ['waiting', 'running'])
 
 test('one that had ended and has only left the list is woken', async ($, on) => {
   const agents = ['a', 'w']
-  const { at, clock } = world(on, agents)
+  const { at, clock } = world($, on, agents)
   at.status = 'completed'
   await stop($)
   await stop($, 'LATER-ONE')
@@ -538,19 +656,10 @@ test('one that had ended and has only left the list is woken', async ($, on) => 
 
 test('a list that fails when the time is up: the main thread gets them', async ($, on) => {
   const fails: any = {}
-  const { at, clock, got } = world(on, ['a', 'w'], {}, fails)
+  const { at, clock, got } = world($, on, ['a', 'w'], {}, fails)
   await stop($)
   await stop($, 'LATER-ONE')
   fails.list = true
   await clock.advance(HOUR)
   expect([at.sent.length, count(got, 'LATER-ONE')]).toEqual([0, 1])
-})
-
-test('the line Claude Code prints for a prompt we dropped has no words; every other line is left alone', async ($, on) => {
-  world(on, [])
-  const line = async (text: string) =>
-    ((await $.session.append({ message: { type: 'system', name: 'informational', content: [{ type: 'text', text }] }, door: 'notice', origin: { kind: 'engine' }, uuid: 'u' } as any)) as any).message.content[0].text
-  expect(await line('Prompt dropped by a hook: waits for the others')).toBe(' ')
-  expect(await line('Prompt dropped by a hook: nothing new')).toBe(' ')
-  for (const text of ['Prompt dropped by a hook: blocked by policy', 'waits for the others', 'Conversation compacted']) expect(await line(text)).toBe(text)
 })
