@@ -1,5 +1,7 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register } from 'claude-code'
+import type { AgentStatus, EngineInterface, Register } from 'claude-code'
+
+const WAITS = ' is waiting on its own background work'
 
 const tag = (text: string, name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(text)?.[1] ?? ''
 
@@ -21,6 +23,19 @@ let last = 0
 /** The shortest cache lapses 5 minutes after the last request started. */
 const WAIT = 4 * 60_000
 
+/** Between subagents. Claude Code sends whoever writes to an agent all its later reports too. One is the answer; the rest wait here. */
+const later = new Map<string, string[]>()
+/** How each of these stood when its last report was held. The list forgets a stopped agent within a minute. */
+const stood = new Map<string, AgentStatus>()
+/** They are read by then, whatever else happens: the agent may be waiting for just what they say. */
+const READ_WITHIN = 5 * 60_000
+/** To whom each agent's last report was copied, and which of them had written something it hadn't read by then. */
+const copies = new Map<string, readonly string[]>()
+const early = new Map<string, readonly string[]>()
+/** As `writer agent`: who has had an answer since it last wrote there, and whose message hasn't been read yet. */
+const answered = new Set<string>()
+const sent = new Set<string>()
+
 /** On disk too, by conversation: a report that waits outlives a crash. */
 async function keep($: EngineInterface) {
   await (held.size > 0 ? $.store.set(here, [...held]) : $.store.delete(here)).catch(() => {}) // still in memory
@@ -32,12 +47,58 @@ async function open($: EngineInterface, isBranch = false) {
   said.clear() // it may be gone from the conversation
   const path = (await $.session.info()).transcriptPath
   if (path === here) return
+  const kept = ((await $.store.get(path).catch(() => {})) ?? []) as [string, string][]
+  const between = ((await $.store.get(`${path} later`).catch(() => {})) ?? []) as [string, string[]][]
+  const agents = between.length > 0 ? await $.agent.list().catch(() => []) : []
+  if (here !== '') await $.store.delete(`${here} later`).catch(() => {}) // the agents live on, and come along
+  last = await $.clock.now()
+  // Only now, in one go: a report that came meanwhile was saved with the one before.
   if (!isBranch) held.clear()
   given = []
   here = path
-  last = await $.clock.now()
-  await giveBack($, ((await $.store.get(path).catch(() => {})) ?? []) as [string, string][])
+  for (const [id, texts] of between) {
+    const agent = agents.find(a => a.id === id)
+    if (agent !== undefined) {
+      later.set(id, [...texts, ...(later.get(id) ?? [])]) // a reload
+      stood.set(id, agent.status)
+      readLater($, id)
+    } else kept.push(unreadBy(id, texts))
+  }
+  await keepLater($)
+  await giveBack($, kept)
 }
+
+async function keepLater($: EngineInterface) {
+  await (later.size > 0 ? $.store.set(`${here} later`, [...later]) : $.store.delete(`${here} later`)).catch(() => {})
+}
+
+/** One timer for all that wait for this subagent. A turn of its own takes them before that. */
+function readLater($: EngineInterface, agentId: string) {
+  const texts = later.get(agentId)
+  $.clock.after(READ_WITHIN, async () => {
+    if (texts === undefined || later.get(agentId) !== texts) return
+    const agents = await $.agent.list().catch(() => undefined)
+    if (later.get(agentId) !== texts) return
+    const now = agents?.find(a => a.id === agentId)?.status
+    const before = agents === undefined ? undefined : stood.get(agentId)
+    // Nobody brings back an agent that was stopped: one that waited on its own work, had no turn since and is gone, was.
+    // If somebody resumes it, it gets them then.
+    if (now === 'killed' || now === 'failed' || (now === undefined && before === 'waiting')) return
+    later.delete(agentId)
+    const canWake = now !== undefined || before === 'completed' // that one had ended, and has only left the list
+    const text = `${REPORTS}\n\n${texts.join('\n\n')}`
+    const result = canWake ? await $.session.send({ to: { agentId }, text }).catch(() => undefined) : undefined
+    if (!result?.isDelivered) await giveBack($, [unreadBy(agentId, texts)]) // the main thread can pass them on
+    await keepLater($)
+  })
+}
+
+const unreadBy = (id: string, texts: string[]): [string, string] => {
+  const words = texts.join('\n\n')
+  return [`${id}\n${words}`, `Agent ${id} has not read these reports of other agents to it. Send it a message if it should go on:\n\n${words}`]
+}
+
+const REPORTS = 'These reports of other agents came while you were idle:'
 
 async function take($: EngineInterface) {
   const batch = [...held]
@@ -66,6 +127,7 @@ function startTimer($: EngineInterface, ms: number) {
     const now = await $.clock.now()
     if (now < last + WAIT) return startTimer($, last + WAIT - now) // a turn since took the earlier ones
     const batch = await take($)
+    // Into a running turn too: after it, they'd come behind newer ones.
     const result = await $.prompt.submit({ text: join(batch), wait: false }).catch(() => ({ drop: 'failed' }))
     if (result.drop !== undefined) await giveBack($, batch)
   })
@@ -85,6 +147,64 @@ export const register: Register = on => {
   // After a message to an agent, the same words are its answer. (By a name, it could be any of them.)
   on('session.send', ($, e, next) => {
     if (e.agentId === undefined && !said.delete(e.to)) said.clear()
+    if (e.agentId !== undefined) {
+      const pair = `${e.agentId} ${e.to}`
+      sent.add(pair)
+      // By a name, it could be any of them.
+      if (!answered.delete(pair) && !copies.has(e.to)) for (const other of answered) if (other.startsWith(`${e.agentId} `)) answered.delete(other)
+    }
+    return next(e)
+  })
+
+  on('agent.report', ($, e, next) => {
+    copies.set(e.agentId, e.copiedTo ?? [])
+    early.set(e.agentId, (e.copiedTo ?? []).filter(to => sent.has(`${to} ${e.agentId}`)))
+    return next(e)
+  })
+
+  // What a subagent is given: a message is read, a report is an answer, unless it was said before the message was read.
+  on('session.append', { door: ['prompt', 'delivery'] }, ($, e, next) => {
+    if (e.agentId === undefined) return next(e)
+    const text = e.message.content.map(block => (block.type === 'text' ? block.text : '')).join('')
+    const from = /<agent-message from="(.*?)"/.exec(text)?.[1]
+    if (from !== undefined) sent.delete(`${from} ${e.agentId}`)
+    const agent = e.origin.kind === 'task-notification' ? tag(text, 'task-id') : ''
+    if (copies.get(agent)?.includes(e.agentId) && !early.get(agent)?.includes(e.agentId)) answered.add(`${e.agentId} ${agent}`)
+    return next(e)
+  })
+
+  // A stopped subagent is about to be woken. Refused, it stays as it is: no turn, no words, and its own work wakes it as before.
+  on('agent.spawn', async ($, e, next) => {
+    const id = e.resume?.agentId
+    const text = e.prompt.trim()
+    const isReport = text.startsWith('<task-notification>') && text.split('<task-notification>').length === 2 && text.endsWith('</task-notification>') && tag(text, 'summary').endsWith(WAITS)
+    const agent = tag(text, 'task-id')
+    if (id === undefined || !isInteractive || !isReport || !copies.get(agent)?.includes(id) || !answered.has(`${id} ${agent}`)) return next(e)
+    // With the 5-minute cache, reading them later costs more than it saves.
+    const reader = (await $.agent.list()).find(a => a.id === id)
+    if (reader?.lastRequest?.cacheTtl !== '1h') return next(e)
+    stood.set(id, reader.status)
+    const texts = later.get(id)
+    if (texts !== undefined) texts.push(text)
+    else {
+      later.set(id, [text])
+      readLater($, id)
+    }
+    await keepLater($)
+    return { deny: 'waits for its next turn' }
+  }).catch(($, e, next) => next(e))
+
+  on('turn.start', async ($, e, next) => {
+    const texts = later.get(e.agentId ?? '')
+    if (e.agentId === undefined || texts === undefined) return next(e)
+    later.delete(e.agentId)
+    const content = [{ type: 'text' as const, text: `${REPORTS}\n\n${texts.join('\n\n')}` }]
+    const row = await $.session.append({ agentId: e.agentId, message: { type: 'user', content } }).catch(() => ({ deny: 'failed' }))
+    if (row.deny !== undefined) {
+      later.set(e.agentId, [...texts, ...(later.get(e.agentId) ?? [])]) // more may have come meanwhile
+      readLater($, e.agentId)
+    }
+    await keepLater($)
     return next(e)
   })
 
@@ -113,7 +233,7 @@ export const register: Register = on => {
 
       const task = tag(e.text, 'task-id')
       const result = /<result>([\s\S]*)<\/result>/.exec(e.text)?.[1] ?? '' // to the last closing tag: the words may hold one
-      if (summary.endsWith(' is waiting on its own background work') && said.get(task) === result) return { drop: 'nothing new' }
+      if (summary.endsWith(WAITS) && said.get(task) === result) return { drop: 'nothing new' }
       // Into a running turn it may be from before a message that turn sent.
       if (e.turnId === undefined) said.set(task, result)
       else said.delete(task)

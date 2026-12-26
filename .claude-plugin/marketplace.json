@@ -1,5 +1,5 @@
 {
   "name": "quiet-agents",
   "owner": { "name": "Lars Talian" },
-  "plugins": [{ "name": "quiet-agents", "source": "./", "description": "Background agents report to your main thread together, not one wake-up each" }]
+  "plugins": [{ "name": "quiet-agents", "source": "./", "description": "Background agents report together, not one wake-up each" }]
 }
