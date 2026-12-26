@@ -3,6 +3,10 @@ import type { AgentStatus, EngineInterface, Register } from 'claude-code'
 
 const WAITS = ' is waiting on its own background work'
 
+/** Why a prompt was dropped. */
+const REPEAT = 'nothing new'
+const LATER = 'waits for the others'
+
 const tag = (text: string, name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(text)?.[1] ?? ''
 
 /** Reports the main thread hasn't had, by agent and words: a later one often doesn't repeat what an earlier one said. */
@@ -229,11 +233,11 @@ export const register: Register = on => {
     const isAgent = isInteractive && e.origin.kind === 'task-notification' && summary.startsWith('Agent "')
     // A failed or stopped agent may need the main thread now.
     if (isAgent && ['', 'completed'].includes(tag(e.text, 'status'))) {
-      if (summary.includes('" is working again: ')) return { drop: 'nothing new' }
+      if (summary.includes('" is working again: ')) return { drop: REPEAT }
 
       const task = tag(e.text, 'task-id')
       const result = /<result>([\s\S]*)<\/result>/.exec(e.text)?.[1] ?? '' // to the last closing tag: the words may hold one
-      if (summary.endsWith(WAITS) && said.get(task) === result) return { drop: 'nothing new' }
+      if (summary.endsWith(WAITS) && said.get(task) === result) return { drop: REPEAT }
       // Into a running turn it may be from before a message that turn sent.
       if (e.turnId === undefined) said.set(task, result)
       else said.delete(task)
@@ -246,7 +250,7 @@ export const register: Register = on => {
         held.set(report, e.text)
         await keep($)
         startTimer($, last + WAIT - now)
-        return { drop: 'waits for the others' }
+        return { drop: LATER }
       }
     }
 
@@ -261,6 +265,13 @@ export const register: Register = on => {
     else given = batch
     return result
   }).catch(($, e, next) => next(e))
+
+  // Claude Code prints a line for each prompt dropped, and a plugin can't prevent it. Ours are left without words: the count says it.
+  on('session.append', { door: 'notice' }, ($, e, next) => {
+    const text = e.message.content.map(block => (block.type === 'text' ? block.text : '')).join('')
+    const isOurs = [REPEAT, LATER].some(why => text === `Prompt dropped by a hook: ${why}`)
+    return next(isOurs ? { ...e, message: { ...e.message, content: [{ type: 'text', text: ' ' }] } } : e)
+  })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const count = await read($, waiting)

@@ -545,3 +545,12 @@ test('a list that fails when the time is up: the main thread gets them', async (
   await clock.advance(HOUR)
   expect([at.sent.length, count(got, 'LATER-ONE')]).toEqual([0, 1])
 })
+
+test('the line Claude Code prints for a prompt we dropped has no words; every other line is left alone', async ($, on) => {
+  world(on, [])
+  const line = async (text: string) =>
+    ((await $.session.append({ message: { type: 'system', name: 'informational', content: [{ type: 'text', text }] }, door: 'notice', origin: { kind: 'engine' }, uuid: 'u' } as any)) as any).message.content[0].text
+  expect(await line('Prompt dropped by a hook: waits for the others')).toBe(' ')
+  expect(await line('Prompt dropped by a hook: nothing new')).toBe(' ')
+  for (const text of ['Prompt dropped by a hook: blocked by policy', 'waits for the others', 'Conversation compacted']) expect(await line(text)).toBe(text)
+})
