@@ -10,7 +10,8 @@ import argparse, glob, json, os, re, sys, time
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 
-WAIT = 4 * 60  # as in hooks/register.tsx
+WAIT, READ_WITHIN = 4 * 60, 5 * 60  # as in hooks/register.tsx
+PAUSES = "is waiting on its own background work"
 # Dollars per million tokens: input, output, and what a cache read costs of the input price.
 # From https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-25; the first match counts.
 PRICES = (
@@ -46,7 +47,8 @@ def tag(text, name):
 
 
 def load(job):
-    """One transcript, in order: ('call', …), ('note', …) for an agent's report, ('other', time)."""
+    """One transcript, in order: a 'call', a 'note' (an agent's report), an 'other' prompt; and what starts no turn: 'mid' (a
+    report during one), 'read' (another agent's message), 'child' (an agent started)."""
     path, since, is_sub = job
     items, at = [], {}
     try:
@@ -55,12 +57,12 @@ def load(job):
         return is_sub, []
     for line in lines:
         is_call = '"type":"assistant"' in line
-        if not is_call and '"type":"user"' not in line:
+        if not is_call and '"type":"user"' not in line and '"queued_command"' not in line:
             continue
         try:
             d = json.loads(line)
             t = d.get("timestamp") or ""
-            if t < since or d.get("type") not in ("user", "assistant") or (d.get("isSidechain") and not is_sub):
+            if t < since or d.get("type") not in ("user", "assistant", "attachment") or (d.get("isSidechain") and not is_sub):
                 continue
             m = d.get("message") or {}
             if d["type"] == "assistant":
@@ -70,25 +72,38 @@ def load(job):
                 split = u.get("cache_creation") or {}
                 w1 = split.get("ephemeral_1h_input_tokens") or 0
                 w5 = (u.get("cache_creation_input_tokens") or 0) - w1
-                call = ["call", when(t), m.get("model") or "", u.get("cache_read_input_tokens") or 0, w5, w1, u.get("input_tokens") or 0, u.get("output_tokens") or 0, m["id"]]
+                call = ["call", when(t), m.get("model") or "", u.get("cache_read_input_tokens") or 0, w5, w1, u.get("input_tokens") or 0, u.get("output_tokens") or 0, m["id"], [], False]
                 if m["id"] in at:  # one answer is several lines; the last one has all it wrote
                     old = items[at[m["id"]]]
                     old[7] = max(old[7], call[7])
                 else:
                     at[m["id"]] = len(items)
                     items.append(call)
+                for b in m.get("content") or []:
+                    if isinstance(b, dict) and b.get("type") == "tool_use":
+                        call = items[at[m["id"]]]
+                        call[10] = True
+                        if b.get("name") == "SendMessage":
+                            call[9].append(str((b.get("input") or {}).get("to")))
                 continue
-            c = m.get("content")
+            mid = d["type"] == "attachment"
+            c = (d.get("attachment") or {}).get("prompt") if mid else m.get("content")
             if isinstance(c, list):
                 if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
+                    done = d.get("toolUseResult")
+                    if isinstance(done, dict) and done.get("status") == "async_launched":
+                        items.append(["child", when(t), done.get("agentId")])
                     continue
                 c = " ".join(b.get("text", "") for b in c if isinstance(b, dict))
             c = c or ""
-            summary = tag(c, "summary") if "<task-notification>" in c[:3000] else ""
-            if summary.startswith('Agent "'):
-                items.append(["note", when(t), tag(c, "task-id"), summary.split('" ')[-1], tag(c, "status"), hash(tag(c, "result"))])
-            else:
-                items.append(["other", when(t), bool(summary)])
+            for sender in re.findall('<agent-message from="(.*?)"', c[:3000]):
+                items.append(["read", when(t), sender])
+            for part in c.split("<task-notification>")[1:] if "<task-notification>" in c[:3000] else [c]:  # several can come in one row
+                summary = tag(part, "summary") if part is not c else ""
+                if summary.startswith('Agent "'):
+                    items.append(["mid" if mid else "note", when(t), tag(part, "task-id"), summary.split('" ')[-1], tag(part, "status"), hash(tag(part, "result"))])
+                elif not mid:
+                    items.append(["other", when(t), bool(summary)])
         except (ValueError, TypeError, AttributeError):
             continue
     return is_sub, items
@@ -101,6 +116,8 @@ def turns(items):
         if x[0] == "call":
             if out:
                 out[-1][1].append(x)
+        elif x[0] not in ("note", "other"):
+            continue
         elif out and not out[-1][1]:
             out[-1][0].append(x)
         else:
@@ -108,8 +125,15 @@ def turns(items):
     return [t for t in out if t[1]]
 
 
+def asking(c, is_gone=False):
+    """What one request takes to read the conversation again and answer. One that's gone saves that, but not the words that
+    started work: the work is still done, only later. What it wrote to the cache is written by the next one."""
+    i, o, k = price(c[2], sum(c[3:7]))
+    return (sum(c[3:6]) * k * i + (0 if is_gone and c[10] else c[7] * o)) / 1e6
+
+
 def quiet(ts):
-    """The plugin's rules over one main thread: (wake-ups, their cost) before and after, and each report's wait."""
+    """The plugin's rules over one main thread: wake-ups before and after, dollars saved, and each report's wait."""
     last = {}
     for starts, _ in ts:
         for s in starts:
@@ -118,7 +142,7 @@ def quiet(ts):
     said, held, due, one = {}, {}, None, 0
     end = ts[0][0][0][1] if ts else 0  # of the last turn there would have been
     was = now = 0
-    paid = pays = 0.0
+    saved = 0.0
     waits = []
 
     def deliver(t):
@@ -128,9 +152,8 @@ def quiet(ts):
         due = None
 
     for starts, calls in ts:
-        total, first = sum(map(cost, (c[:8] for c in calls))), cost(calls[0][:8])
         if due is not None and starts[0][1] >= due:
-            now, pays = now + 1, pays + one
+            now, saved = now + 1, saved - asking(one)
             end = due
             deliver(due)
         only_agents, wakes = all(s[0] == "note" for s in starts), False
@@ -144,29 +167,66 @@ def quiet(ts):
             if status not in ("", "completed"):
                 wakes = True
                 continue
-            if how == "is waiting on its own background work" and said.get(task) == result:
+            if how == PAUSES and said.get(task) == result:
                 continue
             said[task] = result
             if t < end + WAIT and any(k != task and v > t for k, v in last.items()):  # others still at work
-                held.setdefault(task, t)
+                held.setdefault((task, result), t)
                 due = end + WAIT
             else:
-                held.pop(task, None)
+                held.pop((task, result), None)
                 wakes = True
-        if only_agents:
-            was, paid = was + 1, paid + total
+        was += only_agents
+        one = calls[0]
         if wakes:
             deliver(starts[-1][1])
             end = calls[-1][1]
-            if only_agents:
-                now, pays = now + 1, pays + total
+            now += only_agents
         else:
-            pays += total - first  # what it did after reading the report is still done
-        one = first
+            saved += asking(one, True)
     if held:
-        now, pays = now + 1, pays + one
+        now, saved = now + 1, saved - asking(one)
         deliver(due)
-    return was, paid, now, pays, waits
+    return was, now, saved, waits
+
+
+def between(items, me, reads):
+    """The plugin's rule between subagents: whoever writes to an agent is woken by one answer. What that agent says after it,
+    while it waits on its own work, comes with the reader's next turn, or in one go 5 minutes after the first.
+    reads: when an agent read a message, by (who wrote it, who read it). Wake-ups before and after, and dollars saved."""
+    children, sent, answered, starts = set(), {}, set(), []
+    was = now = 0
+    saved, since, one, is_new = 0.0, None, None, True
+    for x in items:
+        if x[0] == "child":
+            children.add(x[2])
+        elif x[0] == "call":
+            if starts:  # a turn begins
+                if since is not None and x[1] >= since + READ_WITHIN:
+                    now, saved, since = now + 1, saved - asking(one), None
+                was += None not in starts
+                if starts == [True]:  # several at once are let through
+                    saved += asking(x, True)
+                    since, one = since or x[1], x
+                else:
+                    now += None not in starts
+                    since = None
+                starts = []
+            for to in x[9]:
+                if not re.fullmatch("a[0-9a-f]{8,}", to):  # by a name, it could be any of them
+                    answered.clear()
+                answered.discard(to)
+                sent[to] = x[1]
+        elif x[0] == "other":
+            starts.append(None)
+        elif x[0] in ("note", "mid"):
+            if x[0] == "note":
+                starts.append(x[3] == PAUSES and x[4] in ("", "completed") and x[2] in answered and x[2] not in children)
+            if any(sent.get(x[2], x[1] + 1) <= t <= x[1] for t in reads.get((me, x[2]), ())):
+                answered.add(x[2])
+    if since is not None:
+        now, saved = now + 1, saved - asking(one)
+    return was, now, saved
 
 
 def lifetimes(calls):
@@ -214,9 +274,11 @@ def main():
     p.add_argument("--days", type=float, default=7)
     p.add_argument("--more", action="store_true", help="also what would save more but change the work")
     p.add_argument("--json", action="store_true", help="the numbers, for a program")
+    p.add_argument("--until", help=argparse.SUPPRESS)
     p.add_argument("--projects", default=os.path.join(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"), "projects"), help=argparse.SUPPRESS)
     a = p.parse_args()
-    start = time.time() - a.days * 86400
+    end = when(a.until) if a.until else time.time()
+    start = end - a.days * 86400
     since = datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
     jobs = []
     for f in glob.glob(os.path.join(a.projects, "*", "**", "*.jsonl"), recursive=True):
@@ -225,13 +287,15 @@ def main():
                 jobs.append((os.path.getmtime(f), (f, since, "subagents" in f.split(os.sep))))
         except OSError:
             pass
-    seen, mains, subs = set(), [], []
+    seen, mains, subs, names = set(), [], [], []
+    jobs = [j for _, j in sorted(jobs)]
     with ProcessPoolExecutor(min(4, os.cpu_count() or 1)) as pool:
-        for is_sub, items in pool.map(load, [j for _, j in sorted(jobs)]):
+        for (path, *_), (is_sub, items) in zip(jobs, pool.map(load, jobs)):
             # A resumed or forked session repeats what was said before it.
-            items = [x for x in items if x[0] != "call" or not (x[8] in seen or seen.add(x[8]))]
+            items = [x for x in items if x[1] < end and (x[0] != "call" or not (x[8] in seen or seen.add(x[8])))]
             if any(x[0] == "call" for x in items):
                 (subs if is_sub else mains).append(items)
+                names += [os.path.basename(path)[6:-6]] if is_sub else []
     if not mains:
         sys.exit("No transcripts found for that time. Try more --days.")
     calls = lambda group: [[x for x in items if x[0] == "call"] for items in group]
@@ -240,15 +304,25 @@ def main():
     total = (main_cost + sub_cost) or 1
     r = {"days": a.days, "sessions": len(mains), "subagents": len(subs), "subagents_share": sub_cost / total, "cache": {}}
     q = [quiet(turns(m)) for m in mains]
-    waits = sorted(w for x in q for w in x[4])
-    saved = sum(x[1] - x[3] for x in q)
-    r["plugin"] = {"woken": sum(x[0] for x in q), "woken_with_it": sum(x[2] for x in q), "saves": saved / total, "saves_of_main": saved / (main_cost or 1),
+    waits = sorted(w for x in q for w in x[3])
+    saved = sum(x[2] for x in q)
+    r["plugin"] = {"woken": sum(x[0] for x in q), "woken_with_it": sum(x[1] for x in q), "saves": saved / total, "saves_of_main": saved / (main_cost or 1),
                    "median_wait_minutes": waits[len(waits) // 2] / 60 if waits else 0}
     for name, group, now in (("main", mains, main_cost), ("subagents", subs, sub_cost)):
         both = [lifetimes(cs) for cs in calls(group)]
         wrote = sum(c[4] + c[5] for cs in calls(group) for c in cs) or 1
         r["cache"][name] = {"hour_now": sum(c[5] for cs in calls(group) for c in cs) / wrote,
                             "5m_saves": (now - sum(b[0] for b in both)) / total, "1h_saves": (now - sum(b[1] for b in both)) / total}
+    reads = {}
+    for me, items in zip(names, subs):
+        for x in items:
+            if x[0] == "read":
+                reads.setdefault((x[2], me), []).append(x[1])
+    b = [between(items, me, reads) for me, items in zip(names, subs)]
+    r["between_subagents"] = {"woken": sum(x[0] for x in b), "woken_with_it": sum(x[1] for x in b), "saves_with_1h": sum(x[2] for x in b) / total}
+    has_hour = r["cache"]["subagents"]["hour_now"] > .5  # what they still wrote again, the hour didn't prevent
+    r["hour_and_between_save"] = (0 if has_hour else r["cache"]["subagents"]["1h_saves"]) + r["between_subagents"]["saves_with_1h"]
+    r["together"] = r["plugin"]["saves"] + max(0, r["hour_and_between_save"])  # without the hour, if that costs more than it saves
     flat = lambda group: [c for cs in calls(group) for c in cs]
     r["spent_on"] = spending(flat(mains) + flat(subs), flat(subs))
     if a.json:
@@ -261,11 +335,17 @@ def main():
     x = r["plugin"]
     print(f"quiet-agents: agents woke your main threads {x['woken']:,} times; with it, {x['woken_with_it']:,}.")
     print(f"  saves {pc(x['saves'])} of all usage, {pc(x['saves_of_main'])} of main threads; a report that waits, waits {x['median_wait_minutes']:.1f} min (median)")
+    x = r["between_subagents"]
+    print(f"  and between subagents, which need the 1h cache below for it: {x['woken']:,} wake-ups become {x['woken_with_it']:,}, saves {pc(x['saves_with_1h'])}")
     print("\nPrompt cache lifetime, change in all usage (minus: costs more):")
     for name, key in (("subagents", "subagentPromptCacheTtl"), ("main", "promptCacheTtl")):
         x = r["cache"][name]
         now = "1h" if x["hour_now"] > .5 else "5m"
         print(f"  {key:24}" + "".join(f"   {t}: {'as now' if t == now else pc(x[t + '_saves']):>6}" for t in ("5m", "1h")))
+    x = r["hour_and_between_save"]
+    print(f"\nTogether: the plugin{' and the 1h cache for subagents' if x > 0 and not has_hour else ''} would save {pc(r['together'])} of all usage.")
+    if x < 0:
+        print(f"  The 1h cache for subagents is left out: with the plugin's part between them, it would cost {pc(-x)} more.")
     if not a.more:
         return
     x = r["spent_on"]

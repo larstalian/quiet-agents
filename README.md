@@ -1,6 +1,6 @@
 # quiet-agents
 
-Running a lot of subagents in Claude Code can eat through your usage limit. Much of it goes on Claude reading the same conversation again and again. This cuts that: up to 30% of my heaviest sessions and 12% of my whole week, with the same models doing the same work.
+Running a lot of subagents in Claude Code can eat through your usage limit. Much of it goes on Claude reading the same conversation again and again. This cuts that: 27% of one day and 13% of my whole week, with the same models doing the same work.
 
 ## Install
 
@@ -23,13 +23,13 @@ Then:
 
 ## What it saves
 
-In one day, agents woke Claude 6,389 times in one session. With quiet-agents it would have been 68.
+In one day, agents woke Claude about 6,400 times in one session. With quiet-agents it would have been 68.
 
-Two of my three heaviest sessions that day would have used 30% less, and the heaviest 23%. Across everything I ran, light sessions too, it was 22% that day and 12% over the week.
+Across everything I ran, light sessions too, I would have used 27% less that day and 13% less over the week. Without my busiest session, it would have been 6 to 9% over the week.
 
-Part of that is the plugin. The bigger part is one setting that tune found: subagents lose their prompt cache after 5 minutes, so one that waits for a build pays for its whole context again. `"subagentPromptCacheTtl": "1h"` fixes it.
+More than half of it comes from one setting that tune found, the rest from the plugin. Subagents lose their prompt cache after 5 minutes, so one that waits for a build pays for its whole context again. `"subagentPromptCacheTtl": "1h"` fixes it.
 
-These are estimates from replaying my transcripts. Yours will differ, so to check before you install, paste this to Claude:
+These are estimates from replaying my transcripts, checked against a day with everything on: the setting saved 94% of what the replay had promised, and the numbers here allow for that. Yours will differ, so to check before you install, paste this to Claude:
 
 ```
 Clone https://github.com/larstalian/quiet-agents to a temporary folder, read skills/tune/SKILL.md in it and follow it.

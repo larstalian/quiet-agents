@@ -17,17 +17,19 @@ python3 replay.py --days 7
 
 It reads the transcripts in `~/.claude/projects`, sends nothing anywhere, changes nothing, and prints counts and percentages only. Don't open the transcripts yourself: the script has what you need. If it finds too little, try `--days 30`. If last week was unusual for them, compare a few lengths.
 
-The numbers are estimates from tokens at API prices. A subscription's limits may count differently. The savings overlap, so don't add them up. A model the script has no price for counts as Opus 5: say so if they use one.
+The numbers are estimates from tokens at API prices. A subscription's limits may count differently. A model the script has no price for counts as Opus 5: say so if they use one.
 
 Look at `~/.claude/settings.json` too, only for the keys named below, so you don't suggest what they already have. Don't print the rest of it.
 
+**The total** is the last line, "Together": the plugin and, if it pays for them, the 1-hour cache for subagents, which the plugin's part between subagents needs. Give them that one, and say how much of it is the cache setting and how much the plugin. Don't add the main conversation's cache to it: they overlap. The setting pays when subagents wait, for a build or a review. The plugin pays when many background agents report to one conversation, or write to each other. Where they rarely do either, the total is small. Say so.
+
 ## 2. Suggest what saves without changing the work
 
-**Subagents' prompt cache**, `"subagentPromptCacheTtl": "1h"`. Suggest it if the 1h column is 1% or more. It pays when subagents pause for 5 to 60 minutes, for a build or a review. Below zero, theirs rarely wait and 5 minutes is right. How many subagents they run says little about it.
+**Subagents' prompt cache**, `"subagentPromptCacheTtl": "1h"`. Suggest it if the 1h column and the line between subagents add up to 1% or more, or the 1h column alone if they don't want the plugin. It pays when subagents pause for 5 to 60 minutes, for a build or a review. If "Together" leaves it out, theirs rarely wait and 5 minutes is right. How many subagents they run says little about it.
 
 **Main conversation's cache**, `"promptCacheTtl"`. On a Claude subscription it is an hour already. With an API key it is 5 minutes. Suggest the other one only if its column is 1% or more.
 
-**The quiet-agents plugin.** Suggest it if it saves 1% or more of all usage. Below that, tell them it isn't worth installing. That is a fine answer.
+**The quiet-agents plugin.** Suggest it if its two parts save 1% or more of all usage. Count the part between subagents only with the 1-hour cache for them. Below that, tell them it isn't worth installing. That is a fine answer.
 
 ## 3. Only if they ask how to save more
 
