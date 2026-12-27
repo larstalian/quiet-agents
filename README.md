@@ -1,3 +1,5 @@
+![A flock of swifts narrows to a single stream across a red sun above a mountain lake.](.github/banner.webp)
+
 # quiet-agents
 
 Running a lot of subagents in Claude Code can eat through your usage limit. Much of it goes on Claude reading the same conversation again and again. This cuts that: 27% of one day and 13% of my whole week, with the same models doing the same work.
