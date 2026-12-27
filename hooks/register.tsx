@@ -5,6 +5,8 @@ const WAITS = ' is waiting on its own background work'
 const AGAIN = '" is working again: '
 /** What Claude Code makes of a prompt without words. */
 const EMPTY = '(no content)'
+/** What has Claude read the reports that wait. Claude Code shows it whatever a plugin does, so it says that nobody typed it. */
+const READ = 'Automatic: read the agent reports above.'
 
 const tag = (text: string, name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(text)?.[1] ?? ''
 
@@ -18,6 +20,8 @@ let skipped = ''
 const said = new Map<string, string>()
 /** The conversation that's open, by its transcript. */
 let here = ''
+/** How long skipped turns took, by which their lines on screen are known. */
+const took = new Set<number>()
 let isTimed = false
 let isBusy = false
 /** `claude -p` ends when its turn does: nothing can wait there. */
@@ -115,7 +119,7 @@ function startTimer($: EngineInterface, ms: number) {
     if (isBusy || (await read($, unread)) === 0) return
     const now = await $.clock.now()
     if (now < last + WAIT) return startTimer($, last + WAIT - now) // a turn since has read the earlier ones
-    const result = await $.prompt.submit({ text: 'The agent reports above came in while you were idle.', wait: false }).catch(() => ({ drop: 'failed' }))
+    const result = await $.prompt.submit({ text: READ, wait: false }).catch(() => ({ drop: 'failed' }))
     if (result.drop !== undefined) startTimer($, WAIT)
   })
 }
@@ -185,6 +189,7 @@ export const register: Register = on => {
   })
 
   on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined && e.turnId === skipped) took.add(e.durationMs)
     if (e.agentId === undefined && e.turnId !== skipped) {
       isBusy = false
       last = await $.clock.now()
@@ -281,7 +286,7 @@ export const register: Register = on => {
     return <Box />
   })
   on('ui.render', { component: 'TurnDuration' }, ($, e, next) => {
-    if (e.props.durationMs >= 1000 || e.props.isExpanded) return next(e) // a skipped turn takes no time: "Baked for 0s"
+    if (e.props.isExpanded || (e.props.durationMs >= 1000 && !took.has(e.props.durationMs))) return next(e)
     const { Box } = $.ui.resolve(e)
     return <Box />
   })
@@ -292,7 +297,7 @@ export const register: Register = on => {
     const { Text } = $.ui.resolve(e)
     return (
       <Text dimColor>
-        {count} agent {count > 1 ? 'reports' : 'report'} waiting for the others
+        {count} agent {count > 1 ? 'reports' : 'report'}, read within 4 minutes
       </Text>
     )
   })

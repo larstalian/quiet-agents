@@ -193,7 +193,7 @@ test('after an API error they still count as waiting', async ($, on) => {
   await tell(note('a', 'finished', 'A'))
   at.ends = { reason: 'error' }
   await say('hello')
-  expect(await drawn($, 'AbovePrompt', { hasSurvey: false, isCollapsed: false, isWorking: false })).toBe('1 agent report waiting for the others')
+  expect(await drawn($, 'AbovePrompt', { hasSurvey: false, isCollapsed: false, isWorking: false })).toBe('1 agent report, read within 4 minutes')
 })
 
 test('the wait counts from the main thread\'s last answer, not from the report or a skipped turn', async ($, on) => {
@@ -323,16 +323,16 @@ test('the line above the prompt counts what waits', async ($, on) => {
   const { tell, say } = world($, on, ['a', 'b', 'c'])
   const line = () => drawn($, 'AbovePrompt', { hasSurvey: false, isCollapsed: false, isWorking: false })
   await tell(note('a', 'finished', 'A'))
-  expect(await line()).toBe('1 agent report waiting for the others')
+  expect(await line()).toBe('1 agent report, read within 4 minutes')
   await tell(note('b', 'finished', 'B'))
   await tell(note('b', 'is working again: x', '', ''))
-  expect(await line()).toBe('2 agent reports waiting for the others')
+  expect(await line()).toBe('2 agent reports, read within 4 minutes')
   await say('hello')
   expect(await line()).toBeUndefined()
 })
 
 test('on screen: no pauses and no lines of skipped turns, but news, and everything in the full view', async ($, on) => {
-  world($, on, ['a', 'b'])
+  const { at, tell, say } = world($, on, ['a', 'b'])
   on('ui.render', ($: any, e: any) => {
     const { Text } = $.ui.resolve(e)
     return Text({ children: 'drawn' })
@@ -346,6 +346,14 @@ test('on screen: no pauses and no lines of skipped turns, but news, and everythi
   expect(await line(30)).toBeUndefined()
   expect(await line(30, true)).toBe('drawn')
   expect(await line(4000)).toBe('drawn')
+  // On a busy computer a skipped turn can take longer.
+  at.ends = { durationMs: 2345 } as any
+  await tell(note('a', WAITS, 'A'))
+  at.ends = { durationMs: 3456 } as any
+  await say('hello')
+  expect(await line(2345)).toBeUndefined()
+  expect(await line(2345, true)).toBe('drawn')
+  expect(await line(3456)).toBe('drawn')
 })
 
 test('the same words after a message to that agent are its answer', async ($, on) => {
