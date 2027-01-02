@@ -10,7 +10,7 @@ import argparse, glob, json, os, re, sys, time
 from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timezone
 
-WAIT, READ_WITHIN = 4 * 60, 5 * 60  # as in hooks/register.tsx
+WAIT, UPDATES_WAIT, READ_WITHIN = 4 * 60, 55 * 60, 5 * 60  # as in hooks/register.tsx
 PAUSES = "is waiting on its own background work"
 # Dollars per million tokens: input, output, and what a cache read costs of the input price.
 # From https://platform.claude.com/docs/en/about-claude/pricing on 2026-12-25; the first match counts.
@@ -147,7 +147,7 @@ def quiet(ts):
 
     def deliver(t):
         nonlocal due
-        waits.extend(t - a for a in held.values())
+        waits.extend(t - a for a, is_update in held.values() if not is_update)
         held.clear()
         due = None
 
@@ -170,9 +170,11 @@ def quiet(ts):
             if how == PAUSES and said.get(task) == result:
                 continue
             said[task] = result
-            if t < end + WAIT and any(k != task and v > t for k, v in last.items()):  # others still at work
-                held.setdefault((task, result), t)
-                due = end + WAIT
+            others = any(k != task and v > t for k, v in last.items())  # still at work
+            if others and (how == PAUSES or t < end + WAIT):
+                held.setdefault((task, result), (t, how == PAUSES))
+                by = end + WAIT if how != PAUSES else end + UPDATES_WAIT if t < end + UPDATES_WAIT else t + UPDATES_WAIT
+                due = by if due is None else min(due, by)
             else:
                 held.pop((task, result), None)
                 wakes = True
@@ -184,7 +186,7 @@ def quiet(ts):
             now += only_agents
         else:
             saved += asking(one, True)
-    if held:
+    if due is not None:
         now, saved = now + 1, saved - asking(one)
         deliver(due)
     return was, now, saved, waits

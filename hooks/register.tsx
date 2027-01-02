@@ -5,13 +5,15 @@ const WAITS = ' is waiting on its own background work'
 const AGAIN = '" is working again: '
 /** What Claude Code makes of a prompt without words. */
 const EMPTY = '(no content)'
-/** What has Claude read the reports that wait. Claude Code shows it whatever a plugin does, so it says that nobody typed it. */
-const READ = 'Automatic: read the agent reports above.'
+/** What has Claude read the reports that wait. Claude Code shows it whatever a plugin does, so it also tells whoever watches what goes on. */
+const ready = (count: number) => (count > 1 ? `${count} agent reports have come in. Time to read them.` : '1 agent report has come in. Time to read it.')
 
 const tag = (text: string, name: string) => new RegExp(`<${name}>([\\s\\S]*?)</${name}>`).exec(text)?.[1] ?? ''
 
-/** Reports that stand in the conversation and haven't been read: Claude's next turn does. */
+/** Finished agents' reports that stand in the conversation and haven't been read: Claude's next turn does. */
 const unread = atom({ plugin: 'quiet-agents', key: 'waiting' } as const, 0)
+/** From an agent that's still at it. Its last report is still to come, so this one can wait much longer. */
+const isUpdate = (text: string) => tag(text, 'summary').endsWith(WAITS)
 /** Reports that can wait, by their words, until the next turn starts. If nothing else came in for it, that turn makes no request. */
 const quiet = new Set<string>()
 let isUrgent = false
@@ -22,7 +24,10 @@ const said = new Map<string, string>()
 let here = ''
 /** How long skipped turns took, by which their lines on screen are known. */
 const took = new Set<number>()
-let isTimed = false
+/** When what waits is read at the latest. */
+let due = Infinity
+/** Like `unread`, of agents that are still at it. */
+let updates = 0
 let isBusy = false
 /** `claude -p` ends when its turn does: nothing can wait there. */
 let isInteractive = true
@@ -30,6 +35,13 @@ let isInteractive = true
 let last = 0
 /** The shortest cache lapses 5 minutes after the last request started. */
 const WAIT = 4 * 60_000
+/** For updates: an agent may be asking something, beside work that never ends. Within the hour that the longer cache lasts. */
+const UPDATES_WAIT = 55 * 60_000
+/** After an API error, or at the usage limit, which can take days: each time twice as long, to 4 hours. */
+const RETRY = 30 * 60_000
+const RETRY_MOST = 4 * 60 * 60_000
+/** How often in a row the plugin has woken Claude without an answer. */
+let tries = 0
 
 /** Between subagents. Claude Code sends whoever writes to an agent all its later reports too. One is the answer; the rest wait here. */
 const later = new Map<string, string[]>()
@@ -51,9 +63,12 @@ async function open($: EngineInterface) {
   last = await $.clock.now()
   const rows = await $.session.messages()
   const answer = rows.findLastIndex(row => row.role === 'assistant' && row.text !== 'No response requested.')
-  const count = rows.slice(answer + 1).filter(row => tag(row.text, 'summary').startsWith('Agent "')).length
+  const reports = rows.slice(answer + 1).filter(row => tag(row.text, 'summary').startsWith('Agent "'))
+  updates = reports.filter(row => isUpdate(row.text)).length
+  const count = reports.length - updates
   await update($, unread, () => count)
-  if (count > 0) startTimer($, WAIT)
+  due = Infinity
+  if (reports.length > 0) await wakeBy($, last + (count > 0 ? WAIT : UPDATES_WAIT))
 
   const path = (await $.session.info()).transcriptPath
   if (path === here) return
@@ -111,16 +126,18 @@ async function tell($: EngineInterface, text: string, saved?: string) {
   else if (saved !== undefined) await $.store.delete(saved).catch(() => {})
 }
 
-function startTimer($: EngineInterface, ms: number) {
-  if (isTimed) return
-  isTimed = true
-  $.clock.after(ms, async () => {
-    isTimed = false
-    if (isBusy || (await read($, unread)) === 0) return
-    const now = await $.clock.now()
-    if (now < last + WAIT) return startTimer($, last + WAIT - now) // a turn since has read the earlier ones
-    const result = await $.prompt.submit({ text: READ, wait: false }).catch(() => ({ drop: 'failed' }))
-    if (result.drop !== undefined) startTimer($, WAIT)
+/** What waits is read by then, if no turn comes before. Each turn that reads it, or fails to, sets the time anew. */
+async function wakeBy($: EngineInterface, time: number) {
+  if (time >= due) return
+  due = time
+  $.clock.after(Math.max(0, time - (await $.clock.now())), async () => {
+    if (isBusy || due !== time) return // by what was set, not by the clock: a timer can be early by it
+    due = Infinity
+    const count = updates + (await read($, unread))
+    if (count === 0) return
+    tries++
+    const result = await $.prompt.submit({ text: ready(count), wait: false }).catch(() => ({ drop: 'failed' }))
+    if (result.drop !== undefined) await wakeBy($, (await $.clock.now()) + WAIT)
   })
 }
 
@@ -159,19 +176,33 @@ export const register: Register = on => {
     const kind = judge(e.text, isIdle)
     // Claude Code keeps a row for each, whatever a plugin does: this one's without words.
     const prompt = kind === 'nothing' ? { ...e, text: '' } : e
-    if (kind === 'now' || !isIdle) return next(prompt) // a running turn reads it with its next request
-    if (kind === 'news') {
+    if (!isIdle) return next(prompt) // a running turn reads it with its next request
+    // A failed agent is heard of again if Claude can't be reached now. One that was stopped isn't: somebody meant that.
+    if (kind === 'now' && !(isInteractive && tag(e.text, 'summary').startsWith('Agent "') && tag(e.text, 'status') === 'failed')) return next(e)
+    const now = await $.clock.now()
+    const isLong = isUpdate(e.text)
+    const add = async (n: number) => {
+      if (isLong) updates = Math.max(0, updates + n)
+      else await update($, unread, count => Math.max(0, count + n))
+    }
+    if (kind !== 'nothing') {
       const task = tag(e.text, 'task-id')
-      const agents = await $.agent.list()
-      if ((await $.clock.now()) >= last + WAIT || !agents.some(a => a.id !== task && (a.status === 'running' || a.status === 'waiting'))) return next(e)
+      const agents = kind === 'now' ? [] : await $.agent.list()
+      const areOthersAtWork = agents.some(a => a.id !== task && (a.status === 'running' || a.status === 'waiting'))
+      if (!areOthersAtWork || (!isLong && now >= last + WAIT)) {
+        await add(1) // its turn may fail
+        const result = await next(e)
+        if (result.drop !== undefined) await add(-1)
+        return result
+      }
     }
     const words = prompt.text || EMPTY
     quiet.add(words)
     const result = await next(prompt)
     if (result.drop !== undefined) quiet.delete(words)
     else if (kind === 'news') {
-      await update($, unread, count => count + 1)
-      startTimer($, Math.max(0, last + WAIT - (await $.clock.now())))
+      await add(1)
+      await wakeBy($, !isLong ? Math.max(now, last + WAIT) : now < last + UPDATES_WAIT ? last + UPDATES_WAIT : now + UPDATES_WAIT)
     }
     return result
   }).catch(($, e, next) => next(e))
@@ -193,8 +224,16 @@ export const register: Register = on => {
     if (e.agentId === undefined && e.turnId !== skipped) {
       isBusy = false
       last = await $.clock.now()
-      if (e.reason === 'aborted' && e.usage === undefined) startTimer($, WAIT) // Esc before Claude has read them
-      else if (e.reason !== 'error') await update($, unread, () => 0)
+      due = Infinity
+      // Esc, an API error or the usage limit, before Claude has read them.
+      if (e.usage === undefined && (e.reason === 'aborted' || e.reason === 'error')) {
+        const count = await read($, unread)
+        if (count + updates > 0) await wakeBy($, last + (e.reason === 'error' ? Math.min(RETRY * 2 ** Math.max(0, tries - 1), RETRY_MOST) : count > 0 ? WAIT : UPDATES_WAIT))
+      } else {
+        tries = 0
+        updates = 0
+        await update($, unread, () => 0)
+      }
     }
     return next(e)
   })
@@ -293,7 +332,7 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     const count = await read($, unread)
-    if (count === 0 || e.props.hasSurvey) return next(e)
+    if (count === 0 || e.props.hasSurvey || e.props.isWorking) return next(e)
     const { Text } = $.ui.resolve(e)
     return (
       <Text dimColor>

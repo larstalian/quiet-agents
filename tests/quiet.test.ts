@@ -8,12 +8,16 @@ const HOUR = 60 * MIN
 
 /** Claude Code in small: a conversation, turns, and requests that read what came since the last answer. */
 const world = ($: any, on: any, running: string[], stored = {}, fails: { drop?: boolean; list?: boolean } = {}) => {
-  const clock = mock.clock(on)
+  // Waits go by one clock and the time by another, as on a real computer.
+  const clock = mock.clock(((name: string, ...rest: any[]) => {
+    const hook = rest.pop()
+    return on(name, ...rest, name === 'clock.now' ? async (...args: any[]) => ({ value: (await hook(...args)).value * at.pace }) : hook)
+  }) as any)
   const disk = new Map<string, unknown>(Object.entries(stored))
   /** What each request read. */
   const got: string[] = []
   const hooks: string[] = []
-  const at = { path: '/t.jsonl', rows: [] as { role: string; text: string }[], sent: [] as string[], isRefused: false, status: 'running', cacheTtl: '1h', ends: { reason: 'answer', usage: {} } as object, turns: 0, isJoined: false, lateRow: undefined as string | undefined, over: Promise.resolve() }
+  const at = { pace: 1, path: '/t.jsonl', rows: [] as { role: string; text: string }[], sent: [] as string[], isRefused: false, status: 'running', cacheTtl: '1h', ends: { reason: 'answer', usage: {} } as object, turns: 0, isJoined: false, lateRow: undefined as string | undefined, over: Promise.resolve() }
   on('store.get', (_: any, e: any) => ({ value: disk.get(e.key) }))
   on('store.set', (_: any, e: any) => (disk.set(e.key, e.value), { value: undefined }))
   on('store.delete', (_: any, e: any) => (disk.delete(e.key), { value: undefined }))
@@ -111,15 +115,176 @@ test('with others at work, reports wait in the conversation and are read togethe
 test('a repeat, and "working again", are never news: no words, no turn', async ($, on) => {
   const { clock, got, at, tell } = world($, on, ['a', 'b'])
   await tell(note('a', WAITS, 'Waiting.'))
-  await clock.advance(4 * MIN)
-  expect(got.length).toBe(1)
   for (let i = 0; i < 20; i++) await tell(note('a', WAITS, 'Waiting.'))
   await tell(note('a', 'is working again: another agent (b) sent it a message', '', ''))
-  await clock.advance(HOUR)
-  expect(got.length).toBe(1)
+  await clock.advance(50 * MIN)
+  expect(got).toEqual([])
   expect(at.rows.slice(-21).filter(row => row.text !== '(no content)')).toEqual([])
   await tell(note('a', WAITS, 'Waiting.'), 'turn')
   expect(at.rows.at(-1)?.text).toBe('(no content)')
+})
+
+test('agents that are still at it don\'t wake Claude: its next turn reads what they said', async ($, on) => {
+  const { clock, got, tell, say } = world($, on, ['a', 'b'])
+  await tell(note('a', WAITS, 'step 1'))
+  await clock.advance(30 * MIN)
+  await tell(note('a', WAITS, 'step 2')) // after a quiet spell too
+  await clock.advance(24 * MIN)
+  expect(got).toEqual([])
+  expect(await drawn($, 'AbovePrompt', { hasSurvey: false, isCollapsed: false, isWorking: false })).toBeUndefined()
+  await say('hello')
+  expect(got[0]).toMatch(/step 1[\s\S]*step 2[\s\S]*hello/)
+  await tell(note('a', 'finished', 'all done'))
+  await clock.advance(4 * MIN)
+  expect(got[1]).toContain('all done')
+  expect(got.length).toBe(2)
+})
+
+test('but when no turn comes for an hour, one reads them all', async ($, on) => {
+  const { clock, got, tell } = world($, on, ['a', 'b'])
+  await tell(note('a', WAITS, 'Shall I go on?'))
+  await clock.advance(40 * MIN)
+  await tell(note('b', WAITS, 'step 1'))
+  await clock.advance(15 * MIN)
+  expect(got.length).toBe(1)
+  expect(got[0]).toMatch(/Shall I go on[\s\S]*step 1[\s\S]*2 agent reports have come in/)
+  await clock.advance(24 * HOUR)
+  expect(got.length).toBe(1)
+})
+
+test('an update that waits holds up no finished agent, and a turn starts its hour again', async ($, on) => {
+  const { clock, got, tell, say } = world($, on, ['a', 'b', 'c'])
+  await tell(note('a', WAITS, 'step 1'))
+  await tell(note('b', 'finished', 'B'))
+  await clock.advance(4 * MIN)
+  expect(got[0]).toMatch(/step 1[\s\S]*B/)
+  await tell(note('a', WAITS, 'step 2'))
+  await clock.advance(50 * MIN)
+  await say('hello')
+  await tell(note('a', WAITS, 'step 3'))
+  await clock.advance(54 * MIN)
+  expect(got.length).toBe(2)
+  await clock.advance(1 * MIN)
+  expect(got.length).toBe(3)
+})
+
+test('after an API error what waits is tried again, and so is a report that went at once', async ($, on) => {
+  const { at, clock, got, tell } = world($, on, ['a', 'b', 'c'])
+  await tell(note('a', 'finished', 'report A'))
+  at.ends = { reason: 'error' }
+  await clock.advance(4 * MIN)
+  expect(got.length).toBe(1)
+  await clock.advance(30 * MIN)
+  expect(got.length).toBe(2)
+  await clock.advance(59 * MIN) // each time twice as long
+  expect(got.length).toBe(2)
+  at.ends = { reason: 'answer' }
+  await clock.advance(1 * MIN)
+  expect(got.length).toBe(3)
+  await clock.advance(24 * HOUR)
+  expect(got.length).toBe(3)
+  at.ends = { reason: 'error' }
+  await tell(note('b', 'finished', 'report B')) // after a quiet spell: at once
+  expect(got.length).toBe(4)
+  at.ends = { reason: 'answer' }
+  await clock.advance(30 * MIN)
+  expect(got.length).toBe(5)
+  await clock.advance(24 * HOUR)
+  expect(got.length).toBe(5)
+})
+
+test('after a restart, updates nobody has read are read within the hour', async ($, on) => {
+  const { at, clock, got } = world($, on, [])
+  at.rows = ['ok', note('a', WAITS, 'step 1')].map((text, i) => ({ role: i === 0 ? 'assistant' : 'user', text }))
+  await start($)
+  await clock.advance(54 * MIN)
+  expect(got).toEqual([])
+  await clock.advance(1 * MIN)
+  expect(got.length).toBe(1)
+})
+
+test('an update after a long quiet spell doesn\'t wake Claude at once', async ($, on) => {
+  const { clock, got, tell } = world($, on, ['a', 'b'])
+  await clock.advance(3 * HOUR)
+  await tell(note('a', WAITS, 'step 1'))
+  await clock.advance(54 * MIN)
+  expect(got).toEqual([])
+  await clock.advance(1 * MIN)
+  expect(got.length).toBe(1)
+})
+
+test('however many turns have failed, it is tried again within 4 hours', async ($, on) => {
+  const { at, clock, got, tell, say } = world($, on, ['a', 'b'])
+  await tell(note('a', 'finished', 'report A'))
+  at.ends = { reason: 'error' }
+  for (let i = 0; i < 20; i++) await say('hello?')
+  await clock.advance(29 * MIN)
+  expect(got.length).toBe(20)
+  await clock.advance(1 * MIN) // only its own tries make the wait longer
+  expect(got.length).toBe(21)
+  await clock.advance(5 * 24 * HOUR)
+  const tries = got.length
+  expect(tries).toBeLessThan(20 + 35)
+  at.ends = { reason: 'answer' }
+  await clock.advance(4 * HOUR)
+  expect(got.length).toBe(tries + 1)
+  await clock.advance(48 * HOUR)
+  expect(got.length).toBe(tries + 1)
+})
+
+test('an agent that somebody stopped, and then Esc: Claude doesn\'t come back to it', async ($, on) => {
+  const { at, clock, got, tell } = world($, on, ['a', 'b'])
+  at.ends = { reason: 'aborted', usage: undefined }
+  await tell(note('a', 'was stopped', '', 'killed'))
+  expect(got.length).toBe(1)
+  at.ends = { reason: 'answer' }
+  await clock.advance(24 * HOUR)
+  expect(got.length).toBe(1)
+})
+
+test('agents that fail at the usage limit, and Claude with them: it hears of them later', async ($, on) => {
+  const { at, clock, got, tell } = world($, on, ['a', 'b'])
+  at.ends = { reason: 'error' }
+  await tell(note('a', 'failed', 'limit', 'failed'))
+  await tell(note('b', 'failed', 'limit', 'failed'))
+  expect(got.length).toBe(2)
+  at.ends = { reason: 'answer' }
+  await clock.advance(HOUR)
+  expect(got.length).toBe(3)
+  expect(got[2]).toContain('2 agent reports have come in')
+  await clock.advance(24 * HOUR)
+  expect(got.length).toBe(3)
+})
+
+test('a clock that runs slow stops nothing', async ($, on) => {
+  const { at, clock, got, tell } = world($, on, ['a', 'b'])
+  at.pace = 0.9999
+  await tell(note('a', WAITS, 'step 1'))
+  await clock.advance(HOUR)
+  expect(got.length).toBe(1)
+  await tell(note('a', 'finished', 'A'))
+  await clock.advance(5 * MIN)
+  expect(got.length).toBe(2)
+})
+
+test('a turn that read them and then died on an API error has read them', async ($, on) => {
+  const { at, clock, got, tell } = world($, on, ['a', 'b', 'c'])
+  await tell(note('a', 'finished', 'report A'))
+  at.ends = { reason: 'error', usage: {} }
+  await clock.advance(24 * HOUR)
+  expect(got.length).toBe(1)
+})
+
+test('after Esc with only updates waiting, they wait their hour', async ($, on) => {
+  const { at, clock, got, tell, say } = world($, on, ['a', 'b'])
+  await tell(note('a', WAITS, 'step 1'))
+  at.ends = { reason: 'aborted', usage: undefined }
+  await say('one')
+  at.ends = { reason: 'answer' }
+  await clock.advance(54 * MIN)
+  expect(got.length).toBe(1)
+  await clock.advance(1 * MIN)
+  expect(got.length).toBe(2)
 })
 
 test('the person, a failure and other work go at once, and what waits is read with them', async ($, on) => {
@@ -143,13 +308,13 @@ for (const [name, before, after] of [
   ['a message, repeat', ['<agent-message from="b">x</agent-message>'], note('a', WAITS, 'Waiting.')],
 ] as const)
   test(`together with others, what is urgent is read at once: ${name}`, async ($, on) => {
-    const { clock, got, tell, together } = world($, on, ['a', 'b'])
+    const { clock, got, tell, say, together } = world($, on, ['a', 'b'])
     await tell(note('a', WAITS, 'Waiting.'))
-    await clock.advance(4 * MIN)
+    await say('hello')
     expect(got.length).toBe(1)
     await together(...before, after)
     expect(got.length).toBe(2)
-    await together(note('a', WAITS, 'three'), note('b', WAITS, 'four')) // and only then
+    await together(note('a', WAITS, 'three'), note('b', 'finished', 'four')) // and only then
     expect(got.length).toBe(2)
     await clock.advance(4 * MIN)
     expect(got.length).toBe(3)
@@ -215,7 +380,7 @@ test('a turn meanwhile starts the wait again', async ($, on) => {
   await tell(note('a', 'finished', 'A'))
   await clock.advance(2 * MIN)
   await say('hello')
-  await tell(note('b', WAITS, 'B'))
+  await tell(note('b', 'finished', 'B'))
   await clock.advance(3 * MIN)
   expect(got.length).toBe(1)
   await clock.advance(1 * MIN)
@@ -225,7 +390,7 @@ test('a turn meanwhile starts the wait again', async ($, on) => {
 test('many at the same moment: none is lost, none is read twice', async ($, on) => {
   const { clock, got, tell } = world($, on, ['a', 'b'])
   const all = Array.from({ length: 100 }, (_, i) => `W${i}.`)
-  await Promise.all(all.map((words, i) => tell(note(i % 2 ? 'a' : 'b', WAITS, words))))
+  await Promise.all(all.map((words, i) => tell(note(i % 2 ? 'a' : 'b', 'finished', words))))
   await clock.advance(HOUR)
   expect(got.length).toBe(1)
   expect(all.filter(words => count(got, words) !== 1)).toEqual([])
@@ -319,6 +484,18 @@ const drawn = async ($: any, component: string, props: object, requestId = 'r') 
   return text
 }
 
+test('what wakes Claude says how many reports have come in', async ($, on) => {
+  const { clock, got, tell } = world($, on, ['a', 'b', 'c'])
+  await tell(note('a', 'finished', 'A'))
+  await clock.advance(5 * MIN)
+  expect(got[0]).toContain('1 agent report has come in. Time to read it.')
+  await tell(note('a', 'finished', 'A2'))
+  await tell(note('b', 'finished', 'B'))
+  await clock.advance(5 * MIN)
+  expect(got[1]).toContain('2 agent reports have come in. Time to read them.')
+  expect(got.length).toBe(2)
+})
+
 test('the line above the prompt counts what waits', async ($, on) => {
   const { tell, say } = world($, on, ['a', 'b', 'c'])
   const line = () => drawn($, 'AbovePrompt', { hasSurvey: false, isCollapsed: false, isWorking: false })
@@ -357,33 +534,28 @@ test('on screen: no pauses and no lines of skipped turns, but news, and everythi
 })
 
 test('the same words after a message to that agent are its answer', async ($, on) => {
-  const { clock, got, tell } = world($, on, ['a', 'b'])
+  const { at, tell } = world($, on, ['a', 'b'])
   const write = (to: string, agentId?: string) => ($ as any).session.send({ to, text: 'job 2', agentId })
+  const heard = () => at.rows.filter(row => row.text.includes('Done.')).length
   await tell(note('a', WAITS, 'Done.'))
-  await clock.advance(4 * MIN)
   await write('b')
   await write('a', 'b') // another agent's message, not the main thread's
   await tell(note('a', WAITS, 'Done.'))
-  await clock.advance(4 * MIN)
-  expect(got.length).toBe(2) // 'b' had said nothing, so it could have been a name
+  expect(heard()).toBe(2) // 'b' had said nothing, so it could have been a name
   await tell(note('b', WAITS, 'B'))
-  await clock.advance(4 * MIN)
   await write('b')
   await tell(note('a', WAITS, 'Done.'))
-  await clock.advance(4 * MIN)
-  expect(got.length).toBe(3)
+  expect(heard()).toBe(2)
   await write('a')
   await tell(note('a', WAITS, 'Done.'))
-  await clock.advance(4 * MIN)
-  expect(got.length).toBe(4)
+  expect(heard()).toBe(3)
 })
 
 test('words that came during a turn are not remembered: a message may have crossed them', async ($, on) => {
-  const { clock, got, tell } = world($, on, ['a', 'b'])
+  const { at, tell } = world($, on, ['a', 'b'])
   await tell(note('a', WAITS, 'Done.'), 'turn')
   await tell(note('a', WAITS, 'Done.'))
-  await clock.advance(4 * MIN)
-  expect(count(got, 'Done.')).toBe(2)
+  expect(at.rows.filter(row => row.text.includes('Done.')).length).toBe(2)
 })
 
 // (/clear, /resume and /branch can't be raised here: only Claude Code answers session.load. A start opens one the same way.)
@@ -401,20 +573,21 @@ test('what waits stays with its conversation, and in a new one nothing has been 
   const { clock, got, at, tell } = world($, on, ['a', 'b'])
   await start($)
   await tell(note('a', WAITS, 'Waiting.'))
+  await tell(note('b', 'finished', 'report B'))
   const before = at.rows
   at.path = '/other.jsonl'
   at.rows = []
   await start($)
   await clock.advance(HOUR)
+  await tell(note('a', WAITS, 'Waiting.'))
   expect(got).toEqual([])
-  await tell(note('a', WAITS, 'Waiting.')) // not a repeat here
-  expect(got.length).toBe(1)
+  expect(at.rows.at(-1)?.text).toContain('Waiting.') // not a repeat here
   at.path = '/t.jsonl'
   at.rows = before
   await start($)
   await clock.advance(4 * MIN)
-  expect(got.length).toBe(2)
-  expect(got[1]).toContain('Waiting.')
+  expect(got.length).toBe(1)
+  expect(got[0]).toMatch(/Waiting[\s\S]*report B/)
 })
 
 test('what 0.8 still held stays on disk until it is in', async ($, on) => {

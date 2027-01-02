@@ -38,7 +38,7 @@ WAITS = "is waiting on its own background work"
 # Reading 1M tokens on Opus 5.6 is $0.20. The person's turn and seven of agents' turns: $1.60.
 M = 1_000_000
 rows = [user(0, "go"), call(1, M)]                         # the wait ends at 241
-rows += [note(100, "a", WAITS, "Waiting."), call(101, M)]  # news: waits for b
+rows += [note(100, "a", WAITS, "Waiting."), call(101, M)]  # an update: waits for the next turn
 rows += [note(110, "a", WAITS, "Waiting."), call(111, M)]  # said already
 rows += [note(120, "a", WAITS, "Waiting."), call(121, M)]  # said already
 rows += [note(130, "b", "finished", "B"), call(131, M)]    # waits with it; both go at 241
@@ -47,8 +47,13 @@ rows += [note(410, "b", "is working again: y", "", ""), call(411, M)]  # never n
 rows += [note(900, "a", "finished", "A"), call(901, M)]    # the last one at work: at once
 r = replay(rows)["plugin"]
 assert (r["woken"], r["woken_with_it"]) == (7, 3), r
-assert near(r["saves"], 4 / 8) and near(r["median_wait_minutes"], 141 / 60), r
-# After a quiet spell the first report goes at once, though b still works.
+assert near(r["saves"], 4 / 8) and near(r["median_wait_minutes"], 111 / 60), r  # of finished ones
+# An update waits for the person's turn, after a quiet spell too. When none comes, it's read after an hour.
+r = replay([user(0, "go"), call(1, M), note(600, "a", WAITS, "1"), call(601, M), user(3000, "more"), call(3001, M), note(9000, "b", "finished", "B"), call(9001, M)])["plugin"]
+assert (r["woken"], r["woken_with_it"]) == (2, 1), r
+r = replay([user(0, "go"), call(1, M), note(600, "a", WAITS, "1"), call(601, M), user(5000, "more"), call(5001, M), note(9000, "b", "finished", "B"), call(9001, M)])["plugin"]
+assert (r["woken"], r["woken_with_it"]) == (2, 2), r
+# After a quiet spell the first finished one goes at once, though b still works.
 r = replay([user(0, "go"), call(1, M), note(600, "a", "finished", "A"), call(601, M), note(700, "b", "finished", "B"), call(701, M)])["plugin"]
 assert (r["woken"], r["woken_with_it"]) == (2, 2), r
 
